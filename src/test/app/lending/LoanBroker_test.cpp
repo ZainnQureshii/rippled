@@ -2331,6 +2331,53 @@ class LoanBroker_test : public beast::unit_test::Suite
         }
     }
 
+    // Alice deletes her broker after deleting her line, and the issuer then disallows incoming
+    // trust lines. The cover payout would open a new line through addEmptyHolding; with
+    // fixCleanup3_6_0 the issuer's lsfDisallowIncomingTrustline refuses it, as TrustSet does.
+    void
+    testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(FeatureBitset features)
+    {
+        using namespace jtx;
+
+        bool const fix360Enabled = features[fixCleanup3_6_0];
+        testcase << "LoanBrokerDelete - IOU owner line deleted, issuer disallows incoming trust "
+                    "lines"
+                 << (fix360Enabled ? " (post-fixCleanup3_6_0)" : " (pre-fixCleanup3_6_0)");
+
+        Account const issuer{"issuer"};
+        Account const alice{"alice"};
+        auto const iou = issuer["IOU"];
+
+        Env env(*this, features);
+        env.fund(XRP(100'000), issuer, alice);
+        env.close();
+        env(fset(issuer, asfDefaultRipple));
+        env.close();
+        env(trust(alice, iou(15'000)));
+        env.close();
+        env(pay(issuer, alice, iou(15'000)));
+        env.close();
+
+        auto const broker = createBroker(env, alice, iou, 0);
+        env(loan_broker::coverDeposit(alice, broker.key, iou(5'000)));
+        env.close();
+        BEAST_EXPECT(env.balance(alice, iou) == beast::kZero);
+
+        // Alice spent her whole balance, so zeroing the limit deletes her line.
+        env(trust(alice, iou(0)));
+        env.close();
+        BEAST_EXPECT(!env.le(keylet::trustLine(alice.id(), iou.issue())));
+
+        env(fset(issuer, asfDisallowIncomingTrustline));
+        env.close();
+        env(trust(alice, iou(10'000)), Ter(tecNO_PERMISSION));
+        env.close();
+        BEAST_EXPECT(!env.le(keylet::trustLine(alice.id(), iou.issue())));
+
+        deleteBrokerAndCheck(
+            env, alice, iou, broker, fix360Enabled ? TER{tecNO_PERMISSION} : TER{tesSUCCESS});
+    }
+
     void
     testLoanBrokerDeleteRequireAuthMPT(FeatureBitset features)
     {
@@ -4214,6 +4261,8 @@ public:
         testPrivateLoanBrokerModify();
 
         testLoanBrokerDeleteCoverPayoutIOU();
+        testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(all_);
+        testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(all_ - fixCleanup3_6_0);
 
         testLoanBrokerDeleteConfidentialCOA(all_);
         testLoanBrokerDeleteConfidentialCOA(all_ - fixCleanup3_5_0);

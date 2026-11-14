@@ -2426,6 +2426,161 @@ private:
         runPrivateVault(cashBasisAll_, tesSUCCESS);
     }
 
+    // A vault or cover withdrawal to self opens a trust line through
+    // addEmptyHolding() when the account has none. With fixCleanup3_6_0 an
+    // issuer with lsfDisallowIncomingTrustline refuses that line with
+    // tecNO_PERMISSION, as TrustSet does; an existing line is unaffected.
+    void
+    testBugSelfWithdrawIssuerDisallowsIncomingTrustline(FeatureBitset features)
+    {
+        using namespace test::jtx;
+
+        bool const fix360Enabled = features[fixCleanup3_6_0];
+        TER const noLineExpected = fix360Enabled ? TER{tecNO_PERMISSION} : TER{tesSUCCESS};
+        std::string const suffix =
+            fix360Enabled ? " (post-fixCleanup3_6_0)" : " (pre-fixCleanup3_6_0)";
+
+        // Alice deposits her whole balance, deletes her now-empty line, and
+        // the issuer opts out of new lines. TrustSet refuses her a line; the
+        // vault payout to self must not open one either.
+        auto const runVaultWithdraw = [&](bool deleteLine) {
+            Env env(*this, features);
+            Account const issuer{"issuer"};
+            Account const alice{"alice"};
+
+            env.fund(XRP(10'000), issuer, alice);
+            env.close();
+            env(fset(issuer, asfDefaultRipple));
+            env.close();
+
+            PrettyAsset const usd{issuer["USD"]};
+            Issue const usdIssue = usd.raw().get<Issue>();
+            env(trust(alice, usd(10'000)));
+            env.close();
+            env(pay(issuer, alice, usd(500)));
+            env.close();
+
+            Vault const vault{env};
+            auto [vaultTx, vaultKeylet] = vault.create({.owner = alice, .asset = usd});
+            env(vaultTx);
+            env.close();
+
+            env(vault.deposit({.depositor = alice, .id = vaultKeylet.key, .amount = usd(500)}));
+            env.close();
+
+            if (deleteLine)
+            {
+                env(trust(alice, usd(0)));
+                env.close();
+                BEAST_EXPECT(!env.le(keylet::trustLine(alice.id(), usdIssue)));
+            }
+
+            env(fset(issuer, asfDisallowIncomingTrustline));
+            env.close();
+
+            if (deleteLine)
+            {
+                env(trust(alice, usd(10'000)), Ter(tecNO_PERMISSION));
+                env.close();
+                BEAST_EXPECT(!env.le(keylet::trustLine(alice.id(), usdIssue)));
+            }
+
+            TER const expected = deleteLine ? noLineExpected : TER{tesSUCCESS};
+            Number const vaultBefore = env.le(vaultKeylet)->at(sfAssetsTotal);
+            env(vault.withdraw({.depositor = alice, .id = vaultKeylet.key, .amount = usd(50)}),
+                Ter(expected));
+            env.close();
+
+            bool const succeeded = isTesSuccess(expected);
+            BEAST_EXPECT((env.le(keylet::trustLine(alice.id(), usdIssue)) != nullptr) == succeeded);
+            Number const vaultAfter = env.le(vaultKeylet)->at(sfAssetsTotal);
+            BEAST_EXPECT(vaultAfter == (succeeded ? vaultBefore - Number{50} : vaultBefore));
+            if (succeeded)
+                BEAST_EXPECT(env.balance(alice, usd.raw()).number() == Number{50});
+        };
+
+        auto const runCoverWithdraw = [&](bool deleteLine) {
+            using namespace loan_broker;
+
+            Env env(*this, features);
+            Account const issuer{"issuer"};
+            Account const alice{"alice"};
+
+            env.fund(XRP(10'000), issuer, alice);
+            env.close();
+            env(fset(issuer, asfDefaultRipple));
+            env.close();
+
+            PrettyAsset const usd{issuer["USD"]};
+            Issue const usdIssue = usd.raw().get<Issue>();
+            env(trust(alice, usd(10'000)));
+            env.close();
+            env(pay(issuer, alice, usd(600)));
+            env.close();
+
+            Vault const vault{env};
+            auto const [createTx, vaultKeylet, subscriptionDate] = vault.createClosedEnded(
+                {.owner = alice, .asset = usd, .subscriptionOffset = std::chrono::seconds{60}});
+            (void)subscriptionDate;
+            env(createTx);
+            env.close();
+
+            env(vault.deposit({.depositor = alice, .id = vaultKeylet.key, .amount = usd(500)}));
+            env.close();
+
+            auto const brokerKeylet =
+                keylet::loanBroker(alice.id(), SeqProxy::rawSequence(env.seq(alice)));
+            env(set(alice, vaultKeylet.key));
+            env.close();
+            env(coverDeposit(alice, brokerKeylet.key, usd(100).value()));
+            env.close();
+
+            if (deleteLine)
+            {
+                env(trust(alice, usd(0)));
+                env.close();
+                BEAST_EXPECT(!env.le(keylet::trustLine(alice.id(), usdIssue)));
+            }
+
+            env(fset(issuer, asfDisallowIncomingTrustline));
+            env.close();
+
+            TER const expected = deleteLine ? noLineExpected : TER{tesSUCCESS};
+            Number const coverBefore = env.le(brokerKeylet)->at(sfCoverAvailable);
+            env(coverWithdraw(alice, brokerKeylet.key, usd(50).value()), Ter(expected));
+            env.close();
+
+            bool const succeeded = isTesSuccess(expected);
+            BEAST_EXPECT((env.le(keylet::trustLine(alice.id(), usdIssue)) != nullptr) == succeeded);
+            Number const coverAfter = env.le(brokerKeylet)->at(sfCoverAvailable);
+            BEAST_EXPECT(coverAfter == (succeeded ? coverBefore - Number{50} : coverBefore));
+        };
+
+        testcase(
+            "bug: VaultWithdraw to self with no line to an issuer that disallows "
+            "incoming trust lines" +
+            suffix);
+        runVaultWithdraw(true);
+
+        testcase(
+            "bug: VaultWithdraw to self over an existing line to an issuer that "
+            "disallows incoming trust lines" +
+            suffix);
+        runVaultWithdraw(false);
+
+        testcase(
+            "bug: LoanBrokerCoverWithdraw to self with no line to an issuer that "
+            "disallows incoming trust lines" +
+            suffix);
+        runCoverWithdraw(true);
+
+        testcase(
+            "bug: LoanBrokerCoverWithdraw to self over an existing line to an "
+            "issuer that disallows incoming trust lines" +
+            suffix);
+        runCoverWithdraw(false);
+    }
+
     // Bug 1: a sponsored XRP VaultWithdraw to a distinct destination is
     // rejected because the vault invariant treats the holder's touched
     // but economically unchanged AccountRoot as a second payout
@@ -2783,6 +2938,8 @@ public:
         testBugIouZeroWithdrawMissingTrustLine();
         testBugXrpZeroWithdrawSponsoredFee();
         testBugSelfWithdrawAfterIssuerClearsDefaultRipple();
+        testBugSelfWithdrawIssuerDisallowsIncomingTrustline(all_);
+        testBugSelfWithdrawIssuerDisallowsIncomingTrustline(all_ - fixCleanup3_6_0);
         testBugSponsoredWithdrawZeroDeltaMisclassifiedAsSecondRecipient();
         testBugSponsorAsDestinationFeeMisappliedToPayout();
         testPrefundedFeeWithdraw();
