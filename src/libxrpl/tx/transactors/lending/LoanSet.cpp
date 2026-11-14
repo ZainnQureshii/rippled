@@ -383,6 +383,7 @@ LoanSet::preclaim(PreclaimContext const& ctx)
     // integral (non-IOU) types. fixCleanup3_5_0 also rejects out-of-range
     // values, e.g. XRP above STAmount::kMaxNativeN, which would otherwise throw.
     bool const fix350Enabled = ctx.view.rules().enabled(fixCleanup3_5_0);
+    bool const fix360Enabled = ctx.view.rules().enabled(fixCleanup3_6_0);
     for (auto const& field : getValueFields())
     {
         if (auto const value = tx[field]; value &&
@@ -412,6 +413,24 @@ LoanSet::preclaim(PreclaimContext const& ctx)
     {
         if (auto const ter = canAddHolding(ctx.view, asset))
             return ter;
+    }
+
+    // The borrower, and the broker owner when it is owed an origination fee, each need a line of
+    // their own when they have none, and an issuer that disallows incoming trust lines refuses it.
+    // Pre-fixCleanup3_6_0: only the issuer-level check above runs.
+    // Post-fixCleanup3_6_0: the holder-level check runs for each payee without a holding.
+    if (fix360Enabled)
+    {
+        if (!holdingExists(ctx.view, borrower, asset))
+        {
+            if (auto const ter = canAddHolding(ctx.view, borrower, asset))
+                return ter;
+        }
+        if (originationFee != beast::kZero && !holdingExists(ctx.view, brokerOwner, asset))
+        {
+            if (auto const ter = canAddHolding(ctx.view, brokerOwner, asset))
+                return ter;
+        }
     }
 
     // vaultPseudo is going to send funds, so it can't be frozen.

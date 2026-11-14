@@ -235,7 +235,7 @@ VaultWithdraw::preclaim(PreclaimContext const& ctx)
     // and would block a no-op create (the DefaultRipple-cleared self-withdraw).
     if (fix340Enabled && account == dstAcct && !holdingExists(ctx.view, dstAcct, vaultAsset))
     {
-        if (auto const ter = canAddHolding(ctx.view, vaultAsset); !isTesSuccess(ter))
+        if (auto const ter = canAddHolding(ctx.view, dstAcct, vaultAsset); !isTesSuccess(ter))
             return ter;
     }
 

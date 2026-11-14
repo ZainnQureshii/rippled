@@ -340,6 +340,18 @@ subtractTransferFee(STAmount const& amount, Rate const& rate);
 canAddHolding(ReadView const& view, Asset const& asset);
 
 /**
+ * Whether `account` may be given a new holding of `asset`: the issuer-level
+ * canAddHolding() check, then the holder's side. An issuer with
+ * lsfDisallowIncomingTrustline refuses a new trust line to any account but a
+ * pseudo-account, which cannot open its own line (post-fixCleanup3_6_0,
+ * tecNO_PERMISSION as TrustSet returns). An existing holding passes. Callers
+ * that create a holding for a pseudo-account they have not yet created
+ * (VaultCreate, LoanBrokerSet) use the account-less overload.
+ */
+[[nodiscard]] TER
+canAddHolding(ReadView const& view, AccountID const& account, Asset const& asset);
+
+/**
  * True if the account already holds this asset (or is the issuer / XRP).
  */
 [[nodiscard]] bool

@@ -659,6 +659,7 @@ addEmptyHolding(
     // Post-fixCleanup3_4_0: an existing line is a no-op. Issuer freeze and
     // DefaultRipple only matter when this function has to create a line.
     bool const fix340Enabled = ctx.view.rules().enabled(fixCleanup3_4_0);
+    bool const fix360Enabled = ctx.view.rules().enabled(fixCleanup3_6_0);
     if (fix340Enabled && ctx.view.exists(index))
         return tecDUPLICATE;
 
@@ -679,6 +680,13 @@ addEmptyHolding(
     // If the line already exists, don't create it again.
     if (!fix340Enabled && ctx.view.exists(index))
         return tecDUPLICATE;
+
+    // An issuer that disallows incoming trust lines refuses a new line to any
+    // holder but a pseudo-account, which cannot open its own line.
+    // Pre-fixCleanup3_6_0: the line is created regardless of the flag.
+    // Post-fixCleanup3_6_0: tecNO_PERMISSION, as TrustSet returns for the same line.
+    if (fix360Enabled && sleSrc->isFlag(lsfDisallowIncomingTrustline) && !isPseudoAccount(sleDst))
+        return tecNO_PERMISSION;
 
     // A reserve sponsor only covers tx.Account's own objects.
     auto const sponsorExp = getEffectiveTxReserveSponsor(ctx, sleDst);

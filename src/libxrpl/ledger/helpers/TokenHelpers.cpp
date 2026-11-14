@@ -629,6 +629,47 @@ holdingExists(ReadView const& view, AccountID const& account, Asset const& asset
         asset.value());
 }
 
+[[nodiscard]] TER
+canAddHolding(ReadView const& view, AccountID const& account, Issue const& issue)
+{
+    if (auto const ter = canAddHolding(view, issue))
+        return ter;
+
+    // An issuer that disallows incoming trust lines refuses a new line to any
+    // holder but a pseudo-account, which cannot open its own line.
+    // Pre-fixCleanup3_6_0: not checked; the line is created regardless.
+    // Post-fixCleanup3_6_0: tecNO_PERMISSION, as TrustSet returns for the same line.
+    bool const fix360Enabled = view.rules().enabled(fixCleanup3_6_0);
+    if (fix360Enabled && !holdingExists(view, account, issue) && !isPseudoAccount(view, account))
+    {
+        auto const issuer = view.read(keylet::account(issue.getIssuer()));
+        if (!issuer)
+            return terNO_ACCOUNT;  // LCOV_EXCL_LINE
+        if (issuer->isFlag(lsfDisallowIncomingTrustline))
+            return tecNO_PERMISSION;
+    }
+
+    return tesSUCCESS;
+}
+
+[[nodiscard]] TER
+canAddHolding(ReadView const& view, AccountID const& account, Asset const& asset)
+{
+    return std::visit(
+        [&]<ValidIssueType TIss>(TIss const& issue) -> TER {
+            // An MPT holder has no opt-out of its own; only the issuance matters.
+            if constexpr (std::is_same_v<TIss, Issue>)
+            {
+                return canAddHolding(view, account, issue);
+            }
+            else
+            {
+                return canAddHolding(view, issue);
+            }
+        },
+        asset.value());
+}
+
 TER
 addEmptyHolding(
     ApplyViewContext ctx,

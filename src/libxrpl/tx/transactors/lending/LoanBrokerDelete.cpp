@@ -114,7 +114,8 @@ LoanBrokerDelete::preclaim(PreclaimContext const& ctx)
 
             if (!holdingExists(ctx.view, brokerOwner, asset))
             {
-                if (auto const ret = canAddHolding(ctx.view, asset); !isTesSuccess(ret))
+                if (auto const ret = canAddHolding(ctx.view, brokerOwner, asset);
+                    !isTesSuccess(ret))
                     return ret;
             }
         }
