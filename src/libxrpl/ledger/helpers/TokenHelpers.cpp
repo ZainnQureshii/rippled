@@ -632,7 +632,7 @@ holdingExists(ReadView const& view, AccountID const& account, Asset const& asset
 [[nodiscard]] TER
 canAddHolding(ReadView const& view, AccountID const& account, Issue const& issue)
 {
-    if (auto const ter = canAddHolding(view, issue))
+    if (auto const ter = canAddHolding(view, issue); !isTesSuccess(ter))
         return ter;
 
     // An issuer that disallows incoming trust lines refuses a new line to any
