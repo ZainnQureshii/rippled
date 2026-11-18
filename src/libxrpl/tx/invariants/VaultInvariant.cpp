@@ -385,6 +385,45 @@ lessOrEqualPlusOneUnit(Number const& lhs, Number const& rhs, Asset const& asset,
     return lhs <= rhs + Number{1, scale};
 }
 
+// A transfer is booked on two trust lines independently and each side rounds
+// to nearest on its own grid, so the receiving side can legitimately end up
+// ahead of the paying side by half a unit of each grid. A stored balance is
+// rounded twice on the way there: the sum is first held as a Number, which
+// keeps at least 18 digits (19 while the mantissa fits in an int64), and only
+// then rounded onto the 16-digit grid, so the first step can move it by half a
+// unit two places below the grid. A receiving balance that ends closer to zero
+// than the smallest IOU amount is flushed to zero, which can add up to that
+// amount on top. The deltas themselves, and the transfer-fee multiplication
+// when there is one, are Number arithmetic too: every intermediate value can
+// be off by half an ulp, under 5e-16 of its value, and there are at most four
+// of them. A gain beyond all that was not paid for by the other side.
+//
+// agreesWithinOneUnit cannot see this: it rounds both sides to the coarser
+// grid first, so a small payment that rounds to zero there is
+// indistinguishable from a whole coarse unit credited on top of it. A payer
+// that did not move at all has no grid to round on, so the receiver may then
+// gain nothing beyond its own rounding noise. XRP and MPT are exact: the
+// receiver may not gain more than the payer lost.
+[[nodiscard]] bool
+gainIsPaidFor(
+    Number const& gain,
+    std::int32_t gainScale,
+    Number const& loss,
+    std::optional<int> lossScale,
+    Asset const& asset)
+{
+    if (asset.integral())
+        return gain <= loss;
+    auto const roundingAllowance = [](int scale) -> Number {
+        return Number{5, scale - 1} + Number{5, scale - 3};
+    };
+    Number const smallestIou{static_cast<std::int64_t>(STAmount::kMinValue), STAmount::kMinOffset};
+    Number tolerance = roundingAllowance(gainScale) + smallestIou + (gain + loss) * Number{2, -15};
+    if (lossScale)
+        tolerance += roundingAllowance(*lossScale);
+    return gain - loss <= tolerance;
+}
+
 }  // namespace
 
 std::int32_t
@@ -488,6 +527,7 @@ ValidVault::finalize(
     bool const enforce = view.rules().enabled(featureSingleAssetVault);
     bool const fix340Enabled = view.rules().enabled(fixCleanup3_4_0);
     bool const fix350Enabled = view.rules().enabled(fixCleanup3_5_0);
+    bool const fix360Enabled = view.rules().enabled(fixCleanup3_6_0);
 
     if (!isTesSuccess(ret))
         return true;  // Do not perform checks
@@ -1061,8 +1101,8 @@ ValidVault::finalize(
                             << "Invariant failed: deposit must change depositor balance";
                         return false;
                     }
-                    auto const localMinScale =
-                        std::max(minScale, computeCoarsestScale({*maybeAccDeltaAssets}));
+                    auto const depositorScale = computeCoarsestScale({*maybeAccDeltaAssets});
+                    auto const localMinScale = std::max(minScale, depositorScale);
 
                     auto const accountDeltaAssets =
                         roundToAsset(vaultAsset, maybeAccDeltaAssets->delta, localMinScale);
@@ -1090,6 +1130,27 @@ ValidVault::finalize(
                     {
                         JLOG(j.fatal()) << "Invariant failed: " <<  //
                             "deposit must change vault and depositor balance by equal amount";
+                        result = false;
+                    }
+
+                    // The one-unit tolerance above is symmetric and taken on the coarser of
+                    // the two grids, so it accepts a vault gaining a whole unit of a coarse
+                    // depositor grid on top of what the depositor paid. Bound the exact
+                    // vault inflow by the exact depositor outflow instead.
+                    // Pre-fixCleanup3_6_0: not checked.
+                    // Post-fixCleanup3_6_0: rejected.
+                    bool const vaultGainPaidFor = !fix360Enabled ||
+                        gainIsPaidFor(
+                            exactVaultDeltaAssets,
+                            computeCoarsestScale({*maybeVaultDeltaAssets}),
+                            maybeAccDeltaAssets->delta * -1,
+                            maybeAccDeltaAssets->scale,
+                            vaultAsset);
+                    if (!vaultGainPaidFor)
+                    {
+                        JLOG(j.fatal()) << "Invariant failed: " <<  //
+                            "deposit must not increase vault balance by more than depositor "
+                            "balance decreased";
                         result = false;
                     }
                 }
@@ -1337,6 +1398,36 @@ ValidVault::finalize(
                             JLOG(j.fatal()) << "Invariant failed: " <<  //
                                 "withdrawal must change vault and destination balance by equal "
                                 "amount";
+                            result = false;
+                        }
+
+                        // The one-unit tolerance above is symmetric and taken on the coarser
+                        // of the two grids, so it accepts a destination gaining a whole unit of
+                        // its coarse grid while the vault gave up almost nothing. Bound the
+                        // exact destination inflow by the exact vault outflow instead, net of
+                        // the transfer fee when one applies.
+                        // Pre-fixCleanup3_6_0: not checked.
+                        // Post-fixCleanup3_6_0: rejected.
+                        auto exactExpectedDestinationDelta = vaultDeltaAssets.delta * -1;
+                        if (feeAdjustedWithdrawal)
+                        {
+                            exactExpectedDestinationDelta =
+                                subtractTransferFee(
+                                    STAmount{vaultAsset, exactExpectedDestinationDelta}, rate)
+                                    .value();
+                        }
+                        bool const destinationGainPaidFor = !fix360Enabled ||
+                            gainIsPaidFor(
+                                destinationDelta.delta,
+                                destinationScale,
+                                exactExpectedDestinationDelta,
+                                vaultDeltaAssets.scale,
+                                vaultAsset);
+                        if (!destinationGainPaidFor)
+                        {
+                            JLOG(j.fatal()) << "Invariant failed: " <<  //
+                                "withdrawal must not increase destination balance by more than "
+                                "vault balance decreased";
                             result = false;
                         }
                     }

@@ -36,6 +36,9 @@ namespace xrpl {
  *   total assets, assets available, shares outstanding
  * - vault withdrawal and clawback reduce assets and share issuance, and
  *   subtracts from: total assets, assets available, shares outstanding
+ * - vault deposit and withdrawal may not credit the receiving trust line
+ *   (vault or destination) with more than the paying one gave up, beyond the
+ *   rounding of the two lines' grids (fixCleanup3_6_0)
  * - vault set must not alter the vault assets or shares balance
  * - no vault transaction can change loss unrealized (it's updated by loan
  *   transactions)
