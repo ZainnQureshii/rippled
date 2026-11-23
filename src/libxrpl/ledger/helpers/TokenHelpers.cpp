@@ -655,19 +655,10 @@ canAddHolding(ReadView const& view, AccountID const& account, Issue const& issue
 [[nodiscard]] TER
 canAddHolding(ReadView const& view, AccountID const& account, Asset const& asset)
 {
-    return std::visit(
-        [&]<ValidIssueType TIss>(TIss const& issue) -> TER {
-            // An MPT holder has no opt-out of its own; only the issuance matters.
-            if constexpr (std::is_same_v<TIss, Issue>)
-            {
-                return canAddHolding(view, account, issue);
-            }
-            else
-            {
-                return canAddHolding(view, issue);
-            }
-        },
-        asset.value());
+    return asset.visit(
+        [&](Issue const& issue) { return canAddHolding(view, account, issue); },
+        // An MPT holder has no opt-out of its own; only the issuance matters.
+        [&](MPTIssue const& issue) { return canAddHolding(view, issue); });
 }
 
 TER
