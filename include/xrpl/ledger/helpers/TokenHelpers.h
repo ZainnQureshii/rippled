@@ -344,9 +344,10 @@ canAddHolding(ReadView const& view, Asset const& asset);
  * canAddHolding() check, then the holder's side. An issuer with
  * lsfDisallowIncomingTrustline refuses a new trust line to any account but a
  * pseudo-account, which cannot open its own line (post-fixCleanup3_6_0,
- * tecNO_PERMISSION as TrustSet returns). An existing holding passes. Callers
- * that create a holding for a pseudo-account they have not yet created
- * (VaultCreate, LoanBrokerSet) use the account-less overload.
+ * tecNO_PERMISSION as TrustSet returns). An existing holding skips the
+ * holder's side but not the issuer-level check. Callers that create a holding
+ * for a pseudo-account they have not yet created (VaultCreate, LoanBrokerSet)
+ * use the account-less overload.
  */
 [[nodiscard]] TER
 canAddHolding(ReadView const& view, AccountID const& account, Asset const& asset);
