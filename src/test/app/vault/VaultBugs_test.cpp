@@ -40,6 +40,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1824,14 +1825,17 @@ private:
     // final-outstanding-share paths. A zero payout must not recreate Alice's
     // unsolicited trust line.
     void
-    testBugIouZeroWithdrawMissingTrustLine()
+    iouZeroWithdrawMissingTrustLine(
+        FeatureBitset features,
+        std::function<void(test::jtx::Env&, test::jtx::Account const& issuer)> const&
+            beforeWithdraw)
     {
         using namespace test::jtx;
         using namespace loan_broker;
         using namespace loan;
         using namespace std::chrono_literals;
 
-        Env env(*this, cashBasisAll_);
+        Env env(*this, features);
 
         Account const issuer{"issuer"};
         Account const owner{"owner"};
@@ -1925,6 +1929,9 @@ private:
         std::uint32_t const redemptionDate = vaultImpaired->at(sfRedemptionDate);
         env.close(NetClock::time_point{NetClock::duration{redemptionDate}} + 1s);
 
+        if (beforeWithdraw)
+            beforeWithdraw(env, issuer);
+
         env(vault.withdraw({.depositor = alice, .id = vaultKeylet.key, .amount = redeemShares}),
             Ter(tesSUCCESS));
         env.close();
@@ -1944,6 +1951,29 @@ private:
         BEAST_EXPECT(vaultAfter->at(sfAssetsTotal) == totalBefore);
         BEAST_EXPECT(vaultAfter->at(sfLossUnrealized) == lossBefore);
         BEAST_EXPECT(vaultAfter->at(sfAssetsAvailable) == asset(0).value());
+    }
+
+    void
+    testBugIouZeroWithdrawMissingTrustLine()
+    {
+        iouZeroWithdrawMissingTrustLine(cashBasisAll_, nullptr);
+    }
+
+    // Same zero payout, but the issuer disallows incoming trust lines before Alice withdraws. No
+    // line is created, so the flag has nothing to refuse and the withdrawal succeeds.
+    void
+    testBugIouZeroWithdrawIssuerDisallowsIncomingTrustline(FeatureBitset features)
+    {
+        using namespace test::jtx;
+
+        testcase(
+            std::string{"bug: IOU zero-value withdraw, issuer disallows incoming trust lines"} +
+            (features[fixCleanup3_6_0] ? " (post-fixCleanup3_6_0)" : " (pre-fixCleanup3_6_0)"));
+
+        iouZeroWithdrawMissingTrustLine(features, [](Env& env, Account const& issuer) {
+            env(fset(issuer, asfDisallowIncomingTrustline));
+            env.close();
+        });
     }
 
     // Same zero-payout withdrawal as testBugMptZeroWithdrawMissingHolding, but
@@ -2936,6 +2966,8 @@ public:
         testBugClawbackAfterLoanImpair();
         testBugMptZeroWithdrawMissingHolding();
         testBugIouZeroWithdrawMissingTrustLine();
+        testBugIouZeroWithdrawIssuerDisallowsIncomingTrustline(cashBasisAll_);
+        testBugIouZeroWithdrawIssuerDisallowsIncomingTrustline(cashBasisAll_ - fixCleanup3_6_0);
         testBugXrpZeroWithdrawSponsoredFee();
         testBugSelfWithdrawAfterIssuerClearsDefaultRipple();
         testBugSelfWithdrawIssuerDisallowsIncomingTrustline(all_);
