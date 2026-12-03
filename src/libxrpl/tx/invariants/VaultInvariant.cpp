@@ -415,10 +415,14 @@ gainIsPaidFor(
     if (asset.integral())
         return gain <= loss;
     auto const roundingAllowance = [](int scale) -> Number {
-        return Number{5, scale - 1} + Number{5, scale - 3};
+        Number const halfGridUnit{5, scale - 1};
+        Number const doubleRoundingSlack{5, scale - 3};
+        return halfGridUnit + doubleRoundingSlack;
     };
     Number const smallestIou{static_cast<std::int64_t>(STAmount::kMinValue), STAmount::kMinOffset};
-    Number tolerance = roundingAllowance(gainScale) + smallestIou + (gain + loss) * Number{2, -15};
+    Number const relativeArithmeticError{2, -15};
+    Number tolerance =
+        roundingAllowance(gainScale) + smallestIou + (gain + loss) * relativeArithmeticError;
     if (lossScale)
         tolerance += roundingAllowance(*lossScale);
     return gain - loss <= tolerance;
@@ -1408,27 +1412,28 @@ ValidVault::finalize(
                         // the transfer fee when one applies.
                         // Pre-fixCleanup3_6_0: not checked.
                         // Post-fixCleanup3_6_0: rejected.
-                        auto exactExpectedDestinationDelta = vaultDeltaAssets.delta * -1;
-                        if (feeAdjustedWithdrawal)
+                        if (fix360Enabled)
                         {
-                            exactExpectedDestinationDelta =
-                                subtractTransferFee(
-                                    STAmount{vaultAsset, exactExpectedDestinationDelta}, rate)
-                                    .value();
-                        }
-                        bool const destinationGainPaidFor = !fix360Enabled ||
-                            gainIsPaidFor(
-                                destinationDelta.delta,
-                                destinationScale,
-                                exactExpectedDestinationDelta,
-                                vaultDeltaAssets.scale,
-                                vaultAsset);
-                        if (!destinationGainPaidFor)
-                        {
-                            JLOG(j.fatal()) << "Invariant failed: " <<  //
-                                "withdrawal must not increase destination balance by more than "
-                                "vault balance decreased";
-                            result = false;
+                            auto exactExpectedDestinationDelta = vaultDeltaAssets.delta * -1;
+                            if (feeAdjustedWithdrawal)
+                            {
+                                exactExpectedDestinationDelta =
+                                    subtractTransferFee(
+                                        STAmount{vaultAsset, exactExpectedDestinationDelta}, rate)
+                                        .value();
+                            }
+                            if (!gainIsPaidFor(
+                                    destinationDelta.delta,
+                                    destinationScale,
+                                    exactExpectedDestinationDelta,
+                                    vaultDeltaAssets.scale,
+                                    vaultAsset))
+                            {
+                                JLOG(j.fatal()) << "Invariant failed: " <<  //
+                                    "withdrawal must not increase destination balance by more "
+                                    "than vault balance decreased";
+                                result = false;
+                            }
                         }
                     }
                 }
