@@ -67,6 +67,15 @@ declare -A expect=(
     [msan]=$'libc++ use passed\nuse-of-uninitialized-value'
 )
 
+declare -A expect_rc=(
+    [regular]=0
+
+    [asan]=nonzero
+    [tsan]=nonzero
+    [ubsan]=nonzero
+    [msan]=nonzero
+)
+
 for compiler in g++ clang++; do
     for name in regular asan tsan ubsan msan; do
         # Only clang implements MemorySanitizer.
@@ -84,12 +93,7 @@ for compiler in g++ clang++; do
             continue
         fi
 
-        if [ "${name}" = "regular" ]; then
-            expected_rc=0
-        else
-            expected_rc=nonzero
-        fi
-        run "${binary}" "${expect[$name]}" "${expected_rc}"
+        run "${binary}" "${expect[${name}]}" "${expect_rc[${name}]}"
     done
 done
 
