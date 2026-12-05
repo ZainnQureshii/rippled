@@ -15,10 +15,11 @@ msan_libcxx_dir="${MSAN_LIBCXX_DIR:?MSAN_LIBCXX_DIR is not set}"
 
 mkdir -p "${dst_dir}"
 
+# Usage: compile <compiler> <name> [<flag>...]
 function compile() {
     local compiler="${1}"
     local name="${2}"
-    local flags="${3:-}"
+    local flags=("${@:3}")
 
     local src="${src_dir}/${name}.cpp"
     local binary="${dst_dir}/${name}-${compiler}"
@@ -26,20 +27,23 @@ function compile() {
     echo "=== Compiling ${name} with ${compiler} ==="
     # Always statically link the C++ library so the test binary does not
     # depend on the host's libstdc++.so.6 version.
-    local compile_cmd="${compiler} -std=c++23 -O1 -g \
-        -pthread \
-        -static-libstdc++ \
-        ${flags} \
-        ${src} -o ${binary}"
-    echo "Compile cmd: ${compile_cmd}"
-    eval "${compile_cmd}"
+    local compile_cmd=(
+        "${compiler}" -std=c++23 -O1 -g
+        -pthread
+        -static-libstdc++
+        "${flags[@]}"
+        "${src}" -o "${binary}"
+    )
+    echo "Compile cmd: ${compile_cmd[*]}"
+    "${compile_cmd[@]}"
 
     echo "=== Patching ${binary} to use ${loader} as PT_INTERP ==="
-    local patch_cmd="patchelf --set-interpreter ${loader} --remove-rpath ${binary}"
-    echo "Patch cmd: ${patch_cmd}"
-    eval "${patch_cmd}"
+    local patch_cmd=(patchelf --set-interpreter "${loader}" --remove-rpath "${binary}")
+    echo "Patch cmd: ${patch_cmd[*]}"
+    "${patch_cmd[@]}"
 }
 
+# The flags of each program, as words that whitespace separates.
 declare -A sanitize=(
     [regular]=""
 
@@ -69,7 +73,8 @@ for compiler in g++ clang++; do
         if [ "${name}" = "msan" ] && [ "${compiler}" != "clang++" ]; then
             continue
         fi
-        compile "${compiler}" "${name}" "${sanitize[${name}]}"
+        read -r -a flags <<<"${sanitize[${name}]}"
+        compile "${compiler}" "${name}" "${flags[@]}"
     done
 done
 
