@@ -22,6 +22,16 @@ API version 2 is available in `xrpld` version 2.0.0 and later. See [API-VERSION-
 
 This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-RPC requests, it is currently the default API version used when no `api_version` is specified.
 
+## Unreleased
+
+These changes are not yet in a release.
+
+### Additions
+
+- `vault_info`: With `featureStructuredCredit`, a vault with tranches carries `tranches`, an array of `{mpt_issuance_id, claim, value, shares}` per debt class (most senior first, computed at the ledger's parent close time), and `equity_value`, the value left to the vault's own share.
+- `ledger_entry`: A vault's entry now carries `accrued_interest`, `nav` and `share_price` (the last while shares are outstanding), computed from the vault's fields. With `featureManagedVault`, a vault that has a manager entry also carries `positions_value`, `dealing_halted_until` and a `positions` array of `{asset, holding, mark_price, last_mark_time, cost_basis, value, stale}`.
+- `ledger_entry`: New `vault_manager` selector, by index or `{"vault_id"}`, and `vault_position` selector, by index or `{"vault_id", "asset"}`. `account_objects` accepts `vault_manager` and `vault_position` as a `type`.
+
 ## XRP Ledger server version 3.6.0
 
 Version 3.6.0 is not yet released.
@@ -38,11 +48,6 @@ Version 3.6.0 is not yet released.
 - `wallet_propose`, `validation_create`, `sign`, `sign_for`, `submit`: Accept `key_type` `uov`. A UOV key has no Base58 form, so its fields are hex. `wallet_propose` returns the 21-byte account reference (`F1` followed by the key id) as `public_key` and `public_key_hex`, the key id as `account_id`, and the 46,593-byte key form, which `PQKeySet` publishes, as `key_form`. `validation_create` returns the 33-byte validator reference as `validation_public_key`, the 32-byte seed as `validation_private_key` and the key form as `key_form`. The 32-byte seed is SHA-512-half of the family seed. `sign`, `sign_for` and `submit` write the account reference as the `SigningPubKey` and read no ledger entry for it. `channel_authorize` returns `badKeyType` (`invalidParams` in API version 1) for `uov`, and `channel_verify` returns `publicMalformed` for a UOV reference, since a payment channel takes no UOV key.
 
 - `validation_create`, `wallet_propose`, `sign`, `channel_authorize`: Accept `key_type` `falcon` (Falcon-512). A Falcon key is accepted by the ledger and the peer network once the `QuantumFalcon` amendment is enabled.
-
-- `vault_info`: With `featureStructuredCredit`, a vault with tranches carries `tranches`, an array of `{mpt_issuance_id, claim, value, shares}` per debt class (most senior first, computed at the ledger's parent close time), and `equity_value`, the value left to the vault's own share.
-
-- `ledger_entry`: A vault's entry now carries `accrued_interest`, `nav` and `share_price` (the last while shares are outstanding), computed from the vault's fields. With `featureManagedVault`, a vault that has a manager entry also carries `positions_value`, `dealing_halted_until` and a `positions` array of `{asset, holding, mark_price, last_mark_time, cost_basis, value, stale}`.
-- `ledger_entry`: New `vault_manager` selector, by index or `{"vault_id"}`, and `vault_position` selector, by index or `{"vault_id", "asset"}`. `account_objects` accepts `vault_manager` and `vault_position` as a `type`.
 
 ### Bugfixes in 3.6.0
 

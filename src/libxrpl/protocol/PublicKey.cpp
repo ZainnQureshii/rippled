@@ -5,7 +5,6 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/strHex.h>
-#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PQPublicKey.h>
@@ -249,9 +248,8 @@ PublicKey::PublicKey(Slice const& slice)
     if (!publicKeyType(slice))
         logicError("PublicKey::PublicKey invalid type");
 
-    // publicKeyType accepts only 33 bytes, 21 for a uov account reference, 65 for a p256 key,
-    // kFalconSize or kDilithiumSize bytes. A key longer than kSize is held in heap_.
-    size_ = static_cast<std::uint16_t>(slice.size());
+    // publicKeyType accepts only 33, 65 (P-256), kFalconSize or kDilithiumSize bytes, or 21 for a
+    // uov account reference. A key longer than kSize goes on the heap.
     if (slice.size() > kSize)
     {
         auto bytes = std::make_shared<std::uint8_t[]>(slice.size());
@@ -262,6 +260,7 @@ PublicKey::PublicKey(Slice const& slice)
     {
         std::memcpy(buf_, slice.data(), slice.size());
     }
+    size_ = static_cast<std::uint16_t>(slice.size());
 }
 
 //------------------------------------------------------------------------------
@@ -289,11 +288,11 @@ publicKeyType(Slice const& slice)
         return KeyType::Dilithium;
     }
 
-    if (slice.size() == PublicKey::kFalconSize && slice[0] == kFalconPublicKeyHeader)
-        return KeyType::Falcon;
-
     if (slice.size() == 65 && slice[0] == 0xF6)
         return KeyType::P256;
+
+    if (slice.size() == PublicKey::kFalconSize && slice[0] == kFalconPublicKeyHeader)
+        return KeyType::Falcon;
 
     return std::nullopt;
 }
@@ -302,11 +301,10 @@ std::optional<KeyType>
 enabledPublicKeyType(Slice const& slice, Rules const& rules)
 {
     auto const type = publicKeyType(slice);
-    if (type == KeyType::UOV || (type == KeyType::Dilithium && !rules.enabled(featureQuantum)))
+    if (type == KeyType::UOV || (type == KeyType::Dilithium && !rules.enabled(featureQuantum)) ||
+        (type == KeyType::P256 && !rules.enabled(featurePasskey)))
         return std::nullopt;
     if (type == KeyType::Falcon && !rules.enabled(featureQuantumFalcon))
-        return std::nullopt;
-    if (type == KeyType::P256 && !rules.enabled(featurePasskey))
         return std::nullopt;
     return type;
 }
@@ -315,9 +313,9 @@ std::optional<KeyType>
 enabledPublicKeyType(Slice const& slice)
 {
     auto const type = publicKeyType(slice);
-    if (type == KeyType::UOV || type == KeyType::Dilithium)
+    if (type == KeyType::UOV || type == KeyType::Dilithium || type == KeyType::P256)
         return std::nullopt;
-    if (type == KeyType::Falcon || type == KeyType::P256)
+    if (type == KeyType::Falcon)
         return std::nullopt;
     return type;
 }
@@ -542,21 +540,22 @@ verify(PublicKey const& publicKey, Slice const& m, Slice const& sig) noexcept
                        sig.data(), sig.size(), m.data(), m.size(), nullptr, 0, publicKey.data()) ==
                 0;
         }
+        if (*type == KeyType::P256)
+        {
+            auto const parsedSig = parseDERSignature(sig);
+            if (!parsedSig)
+                return false;
+
+            // Only the low-S form of (r, s) and (r, n - s) is accepted, so it cannot be swapped.
+            if (std::ranges::lexicographical_compare(kP256HalfOrder, parsedSig->s))
+                return false;
+
+            // The key is the 0xF6 prefix followed by the 32-byte x and y coordinates.
+            return verifyP256ECDSA(
+                sha256(m), *parsedSig, publicKey.data() + 1, publicKey.data() + 33);
+        }
         if (*type == KeyType::Falcon)
             return verifyFalcon(publicKey, m, sig);
-        if (*type == KeyType::UOV)
-            return false;
-        XRPL_ASSERT(*type == KeyType::P256, "xrpl::verify : P-256 is the remaining key type");
-        auto const parsedSig = parseDERSignature(sig);
-        if (!parsedSig)
-            return false;
-
-        // Only the low-S form of (r, s) and (r, n - s) is accepted, so it cannot be swapped.
-        if (std::ranges::lexicographical_compare(kP256HalfOrder, parsedSig->s))
-            return false;
-
-        // The key is the 0xF6 prefix followed by the 32-byte x and y coordinates.
-        return verifyP256ECDSA(sha256(m), *parsedSig, publicKey.data() + 1, publicKey.data() + 33);
     }
     return false;
 }
