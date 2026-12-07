@@ -114,11 +114,16 @@ LoanBrokerDelete::preclaim(PreclaimContext const& ctx)
 
             if (!holdingExists(ctx.view, brokerOwner, asset))
             {
-                if (auto const ret = canAddHolding(ctx.view, brokerOwner, asset);
-                    !isTesSuccess(ret))
+                if (auto const ret = canAddHolding(ctx.view, asset); !isTesSuccess(ret))
                     return ret;
             }
         }
+
+        // The issuer's opt-out from incoming trust lines stands apart from fixCleanup3_5_0:
+        // without it, accountSend opens the owner's line itself.
+        if (auto const ret = checkIncomingTrustline(ctx.view, brokerOwner, asset);
+            !isTesSuccess(ret))
+            return ret;
 
         if (auto const ret = checkDeepFrozen(ctx.view, brokerOwner, asset))
         {

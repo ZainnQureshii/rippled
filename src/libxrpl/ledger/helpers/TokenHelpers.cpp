@@ -629,36 +629,42 @@ holdingExists(ReadView const& view, AccountID const& account, Asset const& asset
         asset.value());
 }
 
-[[nodiscard]] TER
-canAddHolding(ReadView const& view, AccountID const& account, Issue const& issue)
+TER
+checkIncomingTrustline(ReadView const& view, AccountID const& account, Asset const& asset)
 {
-    if (auto const ter = canAddHolding(view, issue); !isTesSuccess(ter))
-        return ter;
+    return asset.visit(
+        [&](Issue const& issue) -> TER {
+            // An issuer that disallows incoming trust lines refuses a new line to any
+            // holder but a pseudo-account, which cannot open its own line.
+            // Pre-fixCleanup3_6_0: not checked; the line is created regardless.
+            // Post-fixCleanup3_6_0: tecNO_PERMISSION, as TrustSet returns for the same line.
+            bool const fix360Enabled = view.rules().enabled(fixCleanup3_6_0);
+            if (!fix360Enabled || holdingExists(view, account, issue) ||
+                isPseudoAccount(view, account))
+                return tesSUCCESS;
 
-    // An issuer that disallows incoming trust lines refuses a new line to any
-    // holder but a pseudo-account, which cannot open its own line.
-    // Pre-fixCleanup3_6_0: not checked; the line is created regardless.
-    // Post-fixCleanup3_6_0: tecNO_PERMISSION, as TrustSet returns for the same line.
-    bool const fix360Enabled = view.rules().enabled(fixCleanup3_6_0);
-    if (fix360Enabled && !holdingExists(view, account, issue) && !isPseudoAccount(view, account))
-    {
-        auto const issuer = view.read(keylet::account(issue.getIssuer()));
-        if (!issuer)
-            return terNO_ACCOUNT;  // LCOV_EXCL_LINE
-        if (issuer->isFlag(lsfDisallowIncomingTrustline))
-            return tecNO_PERMISSION;
-    }
-
-    return tesSUCCESS;
+            auto const issuer = view.read(keylet::account(issue.getIssuer()));
+            if (!issuer)
+            {
+                // LCOV_EXCL_START
+                UNREACHABLE("xrpl::checkIncomingTrustline : issuer of a held asset is missing");
+                return terNO_ACCOUNT;
+                // LCOV_EXCL_STOP
+            }
+            if (issuer->isFlag(lsfDisallowIncomingTrustline))
+                return tecNO_PERMISSION;
+            return tesSUCCESS;
+        },
+        // Only a trust line has an incoming opt-out; an MPT holder has none.
+        [](MPTIssue const&) -> TER { return tesSUCCESS; });
 }
 
 [[nodiscard]] TER
 canAddHolding(ReadView const& view, AccountID const& account, Asset const& asset)
 {
-    return asset.visit(
-        [&](Issue const& issue) { return canAddHolding(view, account, issue); },
-        // An MPT holder has no opt-out of its own; only the issuance matters.
-        [&](MPTIssue const& issue) { return canAddHolding(view, issue); });
+    if (auto const ter = canAddHolding(view, asset); !isTesSuccess(ter))
+        return ter;
+    return checkIncomingTrustline(view, account, asset);
 }
 
 TER

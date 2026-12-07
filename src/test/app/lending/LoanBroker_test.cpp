@@ -2342,7 +2342,8 @@ class LoanBroker_test : public beast::unit_test::Suite
         bool const fix360Enabled = features[fixCleanup3_6_0];
         testcase << "LoanBrokerDelete - IOU owner line deleted, issuer disallows incoming trust "
                     "lines"
-                 << (fix360Enabled ? " (post-fixCleanup3_6_0)" : " (pre-fixCleanup3_6_0)");
+                 << (fix360Enabled ? " (post-fixCleanup3_6_0" : " (pre-fixCleanup3_6_0")
+                 << (features[fixCleanup3_5_0] ? ")" : ", without fixCleanup3_5_0)");
 
         Account const issuer{"issuer"};
         Account const alice{"alice"};
@@ -4353,6 +4354,9 @@ public:
         testLoanBrokerDeleteCoverPayoutIOU();
         testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(all_);
         testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(all_ - fixCleanup3_6_0);
+        testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(all_ - fixCleanup3_5_0);
+        testLoanBrokerDeleteCoverPayoutIssuerDisallowsIncomingTrustline(
+            all_ - fixCleanup3_5_0 - fixCleanup3_6_0);
         testLoanBrokerDeleteAfterCoverWithdrawnToThirdParty(all_);
         testLoanBrokerDeleteAfterCoverWithdrawnToThirdParty(all_ - fixCleanup3_6_0);
         testVaultAndBrokerCreateIssuerDisallowsIncomingTrustline(all_);
