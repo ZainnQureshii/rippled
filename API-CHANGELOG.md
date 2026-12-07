@@ -39,6 +39,8 @@ Version 3.6.0 is not yet released.
 
 - `validation_create`, `wallet_propose`, `sign`, `channel_authorize`: Accept `key_type` `falcon` (Falcon-512). A Falcon key is accepted by the ledger and the peer network once the `QuantumFalcon` amendment is enabled.
 
+- `vault_info`: With `featureStructuredCredit`, a vault with tranches carries `tranches`, an array of `{mpt_issuance_id, claim, value, shares}` per debt class (most senior first, computed at the ledger's parent close time), and `equity_value`, the value left to the vault's own share.
+
 ### Bugfixes in 3.6.0
 
 - `log_level`: The `severity` and `partition` parameters now return `invalidParams` when supplied with non-string values, instead of causing an internal error. ([#7595](https://github.com/XRPLF/rippled/pull/7595))
