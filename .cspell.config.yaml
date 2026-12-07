@@ -44,6 +44,7 @@ suggestWords:
   - synch->sync
 words:
   - abempty
+  - aesni
   - AMMID
   - AMMMPT
   - AMMMPToken
@@ -242,7 +243,6 @@ words:
   - permissioned
   - pointee
   - populator
-  - pqkey
   - preauth
   - preauthorization
   - preauthorize
@@ -252,6 +252,7 @@ words:
   - protobuf
   - protos
   - ptrs
+  - publickeyset
   - pushd
   - pyenv
   - pyparsing

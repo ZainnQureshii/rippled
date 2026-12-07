@@ -12,12 +12,14 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyAlgorithm.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/SOTemplate.h>
 #include <xrpl/protocol/STExchange.h>
@@ -25,7 +27,7 @@
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/Sign.h>
-#include <xrpl/protocol/tokens.h>
+#include <xrpl/protocol/UOVKey.h>
 #include <xrpl/rdb/DatabaseCon.h>
 #include <xrpl/server/Wallet.h>
 
@@ -35,6 +37,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -50,7 +53,7 @@ namespace xrpl {
 std::string
 to_string(Manifest const& m)
 {
-    auto const mk = toBase58(TokenType::NodePublic, m.masterKey);
+    auto const mk = toNodePublicText(m.masterKey);
 
     if (m.revoked())
         return "Revocation Manifest " + mk;
@@ -59,17 +62,47 @@ to_string(Manifest const& m)
         Throw<std::runtime_error>(std::format("No SigningKey in manifest {}", mk));
 
     return "Manifest " + mk + " (" + std::to_string(m.sequence) + ": " +
-        toBase58(TokenType::NodePublic, *m.signingKey) + ")";
+        toNodePublicText(*m.signingKey) + ")";
+}
+
+namespace {
+
+// The bytes of a manifest, and the places in them of the key forms of its uov
+// keys. A place is empty for a key of another type.
+struct ManifestBytes
+{
+    std::string bytes;
+    Slice masterKeyForm;
+    Slice signingKeyForm;
+};
+
+}  // namespace
+
+std::optional<PublicKey>
+manifestFieldKey(Slice const& field)
+{
+    if (uov::isKeyForm(field))
+        return validatorReferenceKey(field);
+    if (!isKeyAllowed(
+            field,
+            KeyRole::ValidatorMaster | KeyRole::ValidatorSigning,
+            EnabledAlgorithms::alwaysEnabled()))
+        return std::nullopt;
+    return PublicKey(field);
 }
 
 std::optional<Manifest>
 deserializeManifest(Slice s, beast::Journal journal)
 {
+    // A manifest is parsed with no ledger, so no amendment is read here.
+    return deserializeManifest(s, EnabledAlgorithms::compiled(), journal);
+}
+
+std::optional<Manifest>
+deserializeManifest(Slice s, EnabledAlgorithms enabled, beast::Journal journal)
+{
     if (s.empty())
         return std::nullopt;
-
-    // A manifest is parsed with no ledger, so no amendment is read here.
-    auto const enabled = EnabledAlgorithms::compiled();
 
     // A valid manifest has a fixed maximum size, so reject anything larger
     // before parsing it.
@@ -112,12 +145,12 @@ deserializeManifest(Slice s, beast::Journal journal)
         if (st.isFieldPresent(sfVersion) && st.getFieldU16(sfVersion) != 0)
             return std::nullopt;
 
-        auto const pk = st.getFieldVL(sfPublicKey);
+        auto const master = manifestFieldKey(makeSlice(st.getFieldVL(sfPublicKey)));
 
-        if (!isKeyAllowed(makeSlice(pk), KeyRole::ValidatorMaster | KeyRole::PublisherKey, enabled))
+        if (!master)
             return std::nullopt;
 
-        PublicKey const masterKey = PublicKey(makeSlice(pk));
+        PublicKey const& masterKey = *master;
         std::uint32_t const seq = st.getFieldU32(sfSequence);
 
         std::string domain;
@@ -157,23 +190,66 @@ deserializeManifest(Slice s, beast::Journal journal)
             if (!hasEphemeralSig)
                 return std::nullopt;
 
-            auto const spk = st.getFieldVL(sfSigningPubKey);
+            signingKey = manifestFieldKey(makeSlice(st.getFieldVL(sfSigningPubKey)));
 
-            if (!isKeyAllowed(
-                    makeSlice(spk), KeyRole::ValidatorSigning | KeyRole::PublisherKey, enabled))
+            if (!signingKey)
                 return std::nullopt;
-
-            signingKey.emplace(makeSlice(spk));
 
             // The signing and master keys can't be the same
             if (*signingKey == masterKey)
                 return std::nullopt;
         }
 
-        std::string const serialized(reinterpret_cast<char const*>(s.data()), s.size());
+        // The manifest holds its bytes once. The template accepted the fields, so each is the
+        // 32 bit sequence or a variable length field: the template refuses a version that is
+        // set to 0, and a manifest of another version is refused above.
+        auto const buffer = std::make_shared<ManifestBytes>();
+        buffer->bytes.assign(reinterpret_cast<char const*>(s.data()), s.size());
+        SerialIter fields{makeSlice(buffer->bytes)};
+        while (!fields.empty())
+        {
+            int type = 0;
+            int name = 0;
+            fields.getFieldID(type, name);
+            // The fields of the manifest end at the end-of-object marker, as they do for the
+            // parse of `st`: a key form is taken from a field of `st` only. The template has no
+            // object field, so an object type is the marker.
+            if (type == STI_OBJECT)
+                break;
+            if (type != STI_VL)
+            {
+                fields.skip(4);
+                continue;
+            }
+            auto const value = fields.getSlice(fields.getVLDataLength());
+            Slice* place = nullptr;
+            if (name == sfPublicKey.fieldValue)
+                place = &buffer->masterKeyForm;
+            else if (name == sfSigningPubKey.fieldValue)
+                place = &buffer->signingKeyForm;
+            if (place != nullptr && uov::isKeyForm(value))
+                *place = value;
+        }
+
+        // No key signs the bytes after the end-of-object marker, so a manifest that holds a
+        // uov key form is refused when it has them. A manifest with classical keys only keeps
+        // them, as it did before uov keys: servers without this rule accept and relay it.
+        if (!fields.empty() && (!buffer->masterKeyForm.empty() || !buffer->signingKeyForm.empty()))
+            return std::nullopt;
+
+        auto const keyForm = [&buffer](Slice const& form) {
+            return form.empty() ? uov::SharedKeyForm{} : uov::SharedKeyForm{buffer, &form};
+        };
 
         // If the manifest is revoked, then the signingKey will be unseated
-        return Manifest(serialized, masterKey, signingKey, seq, domain);
+        return Manifest(
+            std::shared_ptr<std::string const>{buffer, &buffer->bytes},
+            masterKey,
+            signingKey,
+            seq,
+            domain,
+            keyForm(buffer->masterKeyForm),
+            keyForm(buffer->signingKeyForm));
     }
     catch (std::exception const& ex)
     {
@@ -185,17 +261,51 @@ deserializeManifest(Slice s, beast::Journal journal)
 std::optional<Manifest>
 deserializeManifest(STObject const& st, beast::Journal journal)
 {
+    return deserializeManifest(st, EnabledAlgorithms::compiled(), journal);
+}
+
+std::optional<Manifest>
+deserializeManifest(STObject const& st, EnabledAlgorithms enabled, beast::Journal journal)
+{
     Serializer s;
     st.add(s);
-    return deserializeManifest(makeSlice(s.peekData()), journal);
+    return deserializeManifest(makeSlice(s.peekData()), enabled, journal);
+}
+
+bool
+validatorKeysEnabled(Manifest const& m, bool uovEnabled)
+{
+    if (m.masterKeyForm ? !uovEnabled
+                        : !isKeyAllowed(
+                              m.masterKey.slice(),
+                              KeyRole::ValidatorMaster | KeyRole::PublisherKey,
+                              EnabledAlgorithms::alwaysEnabled()))
+        return false;
+
+    if (!m.signingKey)
+        return true;
+
+    if (m.signingKeyForm)
+        return uovEnabled;
+
+    return !m.masterKeyForm &&
+        isKeyAllowed(
+            m.signingKey->slice(),
+            KeyRole::ValidatorSigning | KeyRole::PublisherKey,
+            EnabledAlgorithms::alwaysEnabled());
+}
+
+bool
+validatorKeysEnabled(Manifest const& m, Rules const& rules)
+{
+    return validatorKeysEnabled(m, rules.enabled(featureQuantumUOV));
 }
 
 template <class Stream>
 Stream&
 logMftAct(Stream& s, std::string const& action, PublicKey const& pk, std::uint32_t seq)
 {
-    s << "Manifest: " << action << ";Pk: " << toBase58(TokenType::NodePublic, pk) << ";Seq: " << seq
-      << ";";
+    s << "Manifest: " << action << ";Pk: " << toNodePublicText(pk) << ";Seq: " << seq << ";";
     return s;
 }
 
@@ -208,7 +318,7 @@ logMftAct(
     std::uint32_t seq,
     std::uint32_t oldSeq)
 {
-    s << "Manifest: " << action << ";Pk: " << toBase58(TokenType::NodePublic, pk) << ";Seq: " << seq
+    s << "Manifest: " << action << ";Pk: " << toNodePublicText(pk) << ";Seq: " << seq
       << ";OldSeq: " << oldSeq << ";";
     return s;
 }
@@ -216,30 +326,72 @@ logMftAct(
 bool
 Manifest::verify() const
 {
+    return verifyExpanded().has_value();
+}
+
+std::optional<uov::ExpandedKey>
+Manifest::verifyExpanded() const
+{
     STObject st(sfGeneric);
-    SerialIter sit(serialized.data(), serialized.size());
+    SerialIter sit(serialized->data(), serialized->size());
     st.set(sit);
 
     // The manifest must either have a signing key or be revoked.  This check
     // prevents us from accessing an unseated signingKey in the next check.
     if (!revoked() && !signingKey)
-        return false;
+        return std::nullopt;
+
+    // A uov key verifies with its key form; its PublicKey is a reference. `expanded` receives
+    // the expansion that the check of a key form used.
+    auto const verifies = [&st](
+                              PublicKey const& key,
+                              uov::SharedKeyForm const& form,
+                              SF_VL const& sigField,
+                              uov::ExpandedKey& expanded) {
+        if (!form)
+            return xrpl::verify(st, HashPrefix::Manifest, key, sigField);
+        auto const sig = get(st, sigField);
+        if (!sig)
+            return false;
+        Serializer data;
+        data.add32(HashPrefix::Manifest);
+        st.addWithoutSigningFields(data);
+        auto result = uov::verifyExpanded(
+            uov::validatorReferenceKeyHash(key.slice()),
+            *form,
+            data.slice(),
+            Slice(sig->data(), sig->size()));
+        expanded = std::move(result.expanded);
+        return result.verdict == uov::Verdict::Valid;
+    };
+
+    // The master signature is checked first: a manifest that the master key did not sign costs
+    // no check of its signing key. A uov master key is expanded for this check only.
+    uov::ExpandedKey expanded;
+    if (!verifies(masterKey, masterKeyForm, sfMasterSignature, expanded))
+        return std::nullopt;
+    expanded.reset();
 
     // Signing key and signature are not required for
     // master key revocations
-    if (!revoked() && !xrpl::verify(st, HashPrefix::Manifest, *signingKey))
-        return false;
-
-    return xrpl::verify(st, HashPrefix::Manifest, masterKey, sfMasterSignature);
+    if (!revoked() && !verifies(*signingKey, signingKeyForm, sfSignature, expanded))
+        return std::nullopt;
+    return expanded;
 }
 
 UInt256
-Manifest::hash() const
+manifestHash(Slice const& serialized)
 {
     STObject st(sfGeneric);
     SerialIter sit(serialized.data(), serialized.size());
     st.set(sit);
     return st.getHash(HashPrefix::Manifest);
+}
+
+UInt256
+Manifest::hash() const
+{
+    return manifestHash(makeSlice(*serialized));
 }
 
 bool
@@ -264,7 +416,7 @@ std::optional<Blob>
 Manifest::getSignature() const
 {
     STObject st(sfGeneric);
-    SerialIter sit(serialized.data(), serialized.size());
+    SerialIter sit(serialized->data(), serialized->size());
     st.set(sit);
     if (!get(st, sfSignature))
         return std::nullopt;
@@ -275,7 +427,7 @@ Blob
 Manifest::getMasterSignature() const
 {
     STObject st(sfGeneric);
-    SerialIter sit(serialized.data(), serialized.size());
+    SerialIter sit(serialized->data(), serialized->size());
     st.set(sit);
     return st.getFieldVL(sfMasterSignature);
 }
@@ -367,6 +519,22 @@ ManifestCache::getMasterKey(PublicKey const& pk) const
     return pk;
 }
 
+uov::SharedKeyForm
+ManifestCache::getSigningKeyForm(PublicKey const& pk) const
+{
+    std::shared_lock const lock{mutex_};
+
+    auto const master = signingToMasterKeys_.find(pk);
+    if (master == signingToMasterKeys_.end())
+        return {};
+
+    auto const iter = map_.find(master->second);
+    if (iter == map_.end() || !iter->second.signingKeyForm)
+        return {};
+
+    return iter->second.signingKeyForm;
+}
+
 std::optional<std::uint32_t>
 ManifestCache::getSequence(PublicKey const& pk) const
 {
@@ -398,7 +566,7 @@ ManifestCache::getManifest(PublicKey const& pk) const
     auto const iter = map_.find(pk);
 
     if (iter != map_.end() && !iter->second.revoked())
-        return iter->second.serialized;
+        return *iter->second.serialized;
 
     return std::nullopt;
 }
@@ -421,7 +589,7 @@ ManifestCache::getRawManifest(PublicKey const& pk) const
     std::shared_lock const lock{mutex_};
 
     if (auto const iter = map_.find(pk); iter != map_.end())
-        return std::make_pair(iter->second.sequence, iter->second.serialized);
+        return std::make_pair(iter->second.sequence, *iter->second.serialized);
 
     return std::nullopt;
 }
@@ -429,15 +597,20 @@ ManifestCache::getRawManifest(PublicKey const& pk) const
 namespace {
 
 // The manifest that the fields of a ltMANIFEST entry make, or nullopt when
-// they do not make one. The caller verifies it.
+// they do not make one. The key form of a uov key goes in the place of its
+// 33 byte reference, as in the bytes that the keys signed. The caller
+// verifies it.
 std::optional<Manifest>
 manifestFromSLE(SLE const& sle, beast::Journal j)
 {
+    auto const masterKeyForm = sle.at(~sfMasterKeyForm);
+    auto const signingKeyForm = sle.at(~sfSigningKeyForm);
+
     STObject st{sfGeneric};
     st.at(sfSequence) = sle.at(sfSequence);
-    st.at(sfPublicKey) = sle.at(sfPublicKey);
+    st.at(sfPublicKey) = masterKeyForm ? *masterKeyForm : sle.at(sfPublicKey);
     st.at(sfMasterSignature) = sle.at(sfMasterSignature);
-    st.at(~sfSigningPubKey) = sle.at(~sfSigningPubKey);
+    st.at(~sfSigningPubKey) = signingKeyForm ? signingKeyForm : sle.at(~sfSigningPubKey);
     st.at(~sfSignature) = sle.at(~sfSignature);
     st.at(~sfDomain) = sle.at(~sfDomain);
     return deserializeManifest(st, j);
@@ -498,8 +671,9 @@ ManifestCache::applyLedger(ManifestLedgerReader const& read, HashSet<PublicKey> 
         // The entry at the key of a master key can be the signing copy of
         // another account, and a ledger that is not validated can hold an
         // entry under a key that did not sign it. Only the manifest of the
-        // key that was asked for is applied or reported.
-        if (!mo || mo->masterKey != pk)
+        // key that was asked for is applied or reported. A uov master key
+        // signs only for a uov signing key.
+        if (!mo || mo->masterKey != pk || !validatorKeysEnabled(*mo, true))
             continue;
 
         if (heldNewer)
@@ -553,9 +727,10 @@ ManifestCache::applyGossip(
         {
             // When the fields of the entry make the bytes of `m`, `m` is
             // applied as gossip, so that the caller sees it accepted.
+            // A uov master key signs only for a uov signing key.
             if (auto onLedger = manifestFromSLE(*sle, j_); onLedger &&
-                onLedger->masterKey == m.masterKey && onLedger->serialized != m.serialized &&
-                onLedger->sequence >= m.sequence)
+                onLedger->masterKey == m.masterKey && validatorKeysEnabled(*onLedger, true) &&
+                *onLedger->serialized != *m.serialized && onLedger->sequence >= m.sequence)
             {
                 auto const disposition = applyManifest(std::move(*onLedger), policy);
                 if (disposition == ManifestDisposition::Accepted ||
@@ -628,17 +803,10 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
 {
     bool const uncapped = cap == ManifestRateLimitCapPolicy::Uncapped;
 
-    // The signature is checked only on the first `prewriteCheck` run (under the
-    // read lock). It is expensive, so `checkSignature` is cleared the first
-    // time it is read; the second run (under the write lock) skips it.
-    bool checkSignature = true;
-
-    // Check the manifest against the conditions that do not require a
-    // `unique_lock` (write lock) on the `mutex_`.
-    auto const prewriteCheck = [this, &m, &checkSignature](
-                                   auto const& iter,
-                                   auto const& lock) -> std::optional<ManifestDisposition> {
-        XRPL_ASSERT(lock.owns_lock(), "xrpl::ManifestCache::applyManifest::prewriteCheck : locked");
+    // Whether the cache holds a manifest of this master key with the same or a
+    // higher sequence.
+    auto const isStale = [this, &m](auto const& iter, auto const& lock) {
+        XRPL_ASSERT(lock.owns_lock(), "xrpl::ManifestCache::applyManifest::isStale : locked");
         (void)lock;  // not used. parameter is present to ensure the mutex is
                      // locked when the lambda is called.
         if (iter != map_.end() && m.sequence <= iter->second.sequence)
@@ -649,18 +817,23 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
             // doesn't have the latest data.
             if (auto stream = j_.debug())
                 logMftAct(stream, "Stale", m.masterKey, m.sequence, iter->second.sequence);
-            return ManifestDisposition::Stale;
+            return true;
         }
+        return false;
+    };
 
-        if (checkSignature)
+    // Check the manifest against the conditions that do not require a
+    // `unique_lock` (write lock) on the `mutex_`. The caller verified the
+    // manifest's signatures before the first call.
+    auto const prewriteCheck = [this, &m, &isStale](
+                                   auto const& iter,
+                                   auto const& lock) -> std::optional<ManifestDisposition> {
+        XRPL_ASSERT(lock.owns_lock(), "xrpl::ManifestCache::applyManifest::prewriteCheck : locked");
+        if (isStale(iter, lock))
         {
-            checkSignature = false;
-            if (!m.verify())
-            {
-                if (auto stream = j_.warn())
-                    logMftAct(stream, "Invalid", m.masterKey, m.sequence);
-                return ManifestDisposition::Invalid;
-            }
+            // LCOV_EXCL_START reached only when another thread applies it between the locks
+            return ManifestDisposition::Stale;
+            // LCOV_EXCL_STOP
         }
 
         // If the master key associated with a manifest is or might be
@@ -680,22 +853,15 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
         if (auto const x = signingToMasterKeys_.find(m.masterKey); x != signingToMasterKeys_.end())
         {
             JLOG(j_.warn()) << to_string(m) << ": Master key already used as ephemeral key for "
-                            << toBase58(TokenType::NodePublic, x->second);
+                            << toNodePublicText(x->second);
 
             return ManifestDisposition::BadMasterKey;
         }
 
+        // Manifest::verify() refuses a manifest that is not revoked and has no
+        // signing key, so a manifest that is not revoked has one here.
         if (!revoked)
         {
-            if (!m.signingKey)
-            {
-                JLOG(j_.warn()) << to_string(m)
-                                << ": is not revoked and the manifest has no "
-                                   "signing key. Hence, the manifest is "
-                                   "invalid";
-                return ManifestDisposition::Invalid;
-            }
-
             // Sanity check: the ephemeral key of this manifest should not be
             // used as the master or ephemeral key of another manifest:
             if (auto const x = signingToMasterKeys_.find(*m.signingKey);
@@ -703,7 +869,7 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
             {
                 JLOG(j_.warn()) << to_string(m)
                                 << ": Ephemeral key already used as ephemeral key for "
-                                << toBase58(TokenType::NodePublic, x->second);
+                                << toNodePublicText(x->second);
 
                 return ManifestDisposition::BadEphemeralKey;
             }
@@ -746,6 +912,26 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
         return false;
     };
 
+    // Refuse an update with a uov key of a cached unlisted master key when the
+    // last one was accepted less than kUntrustedUovUpdateInterval ago: each
+    // costs a key expansion and a relay to every peer. A revocation is not
+    // refused: a master key has one, and it must not wait. Called under both
+    // the read and write lock, as atUntrustedCap is.
+    auto const tooSoon = [this, &m, uncapped](auto const& iter, auto const& lock) {
+        XRPL_ASSERT(lock.owns_lock(), "xrpl::ManifestCache::applyManifest::tooSoon : locked");
+        (void)lock;  // not used. parameter is present to ensure the mutex is
+                     // locked when the lambda is called.
+        if (uncapped || iter == map_.end() || !m.hasUovKey() || m.revoked())
+            return false;
+        auto const last = untrustedUovUpdates_.find(m.masterKey);
+        if (last == untrustedUovUpdates_.end() ||
+            clock_.now() - last->second >= kUntrustedUovUpdateInterval)
+            return false;
+        if (auto stream = j_.debug())
+            logMftAct(stream, "UntrustedRate", m.masterKey, m.sequence);
+        return true;
+    };
+
     {
         std::shared_lock const sl{mutex_};
         auto const iter = map_.find(m.masterKey);
@@ -753,9 +939,36 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
         if (atUntrustedCap(iter, sl))
             return ManifestDisposition::UntrustedCapacity;
 
-        if (auto d = prewriteCheck(iter, sl); d.has_value())
+        if (tooSoon(iter, sl))
+            return ManifestDisposition::UntrustedRate;
+
+        if (isStale(iter, sl))
+            return ManifestDisposition::Stale;
+    }
+
+    // The signature check can expand two uov keys, so it holds no lock. It is
+    // made once; the checks under the locks below do not repeat it.
+    auto const signingKeyExpanded = m.verifyExpanded();
+    if (!signingKeyExpanded)
+    {
+        if (auto stream = j_.warn())
+            logMftAct(stream, "Invalid", m.masterKey, m.sequence);
+        return ManifestDisposition::Invalid;
+    }
+
+    {
+        std::shared_lock const sl{mutex_};
+        if (auto d = prewriteCheck(map_.find(m.masterKey), sl); d.has_value())
             return *d;
     }
+
+    // A held manifest keeps the expansion of its uov signing key, so the
+    // proposals and validations of that key do not expand it each time. The
+    // expansion is the one the signature check made, not a second one. A uov
+    // master key is expanded for that check only.
+    auto const expanded = m.signingKeyForm
+        ? uov::retainExpandedKey(*m.signingKeyForm, *signingKeyExpanded)
+        : uov::ExpandedKey{};
 
     std::unique_lock const sl{mutex_};
     auto const iter = map_.find(m.masterKey);
@@ -763,7 +976,18 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
     // Re-check the cap under the write lock: the cache may have grown while the
     // read lock above was released.
     if (atUntrustedCap(iter, sl))
+    {
+        // LCOV_EXCL_START reached only when another thread fills the cap between the locks
         return ManifestDisposition::UntrustedCapacity;
+        // LCOV_EXCL_STOP
+    }
+
+    if (tooSoon(iter, sl))
+    {
+        // LCOV_EXCL_START reached only when another thread applies an update between the locks
+        return ManifestDisposition::UntrustedRate;
+        // LCOV_EXCL_STOP
+    }
 
     // Since we released the previously held read lock, it's possible that the
     // collections have been written to. This means we need to run
@@ -775,7 +999,7 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
     // Note: It's a mistake to use an upgradable lock. This is a recipe for
     // deadlock.
     if (auto d = prewriteCheck(iter, sl); d.has_value())
-        return *d;
+        return *d;  // LCOV_EXCL_LINE reached only when another thread changes it between the locks
 
     bool const revoked = m.revoked();
     // This is the first manifest we are seeing for a master key. This should
@@ -797,7 +1021,14 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
         // Count this key against the untrusted cap. Uncapped keys (listed,
         // configured, or DB-loaded) are not tracked.
         if (!uncapped)
+        {
             untrustedKeys_.insert(masterKey);
+            if (m.hasUovKey())
+                untrustedUovUpdates_[masterKey] = clock_.now();
+        }
+
+        if (expanded)
+            expandedKeys_[masterKey] = expanded;
 
         map_.emplace(masterKey, std::move(m));
 
@@ -815,7 +1046,14 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
     // If this key was counted against the cap but now arrives uncapped, free
     // its slot without waiting for promoteToTrusted.
     if (uncapped)
+    {
         untrustedKeys_.erase(m.masterKey);
+        untrustedUovUpdates_.erase(m.masterKey);
+    }
+    else if (m.hasUovKey())
+    {
+        untrustedUovUpdates_[m.masterKey] = clock_.now();
+    }
 
     signingToMasterKeys_.erase(
         *iter->second.signingKey);  // NOLINT(bugprone-unchecked-optional-access) prewriteCheck
@@ -826,6 +1064,15 @@ ManifestCache::applyManifest(Manifest m, ManifestRateLimitCapPolicy const cap)
         signingToMasterKeys_.emplace(
             *m.signingKey, m.masterKey);  // NOLINT(bugprone-unchecked-optional-access)
                                           // non-revoked manifest always has signingKey
+    }
+
+    if (expanded)
+    {
+        expandedKeys_[m.masterKey] = expanded;
+    }
+    else
+    {
+        expandedKeys_.erase(m.masterKey);
     }
 
     iter->second = std::move(m);
@@ -844,6 +1091,7 @@ ManifestCache::promoteToTrusted(PublicKey const& pk)
     // the count.
     std::unique_lock const sl{mutex_};
     untrustedKeys_.erase(pk);
+    untrustedUovUpdates_.erase(pk);
 }
 
 void

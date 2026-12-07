@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/protocol/Feature.h>  // IWYU pragma: keep
 #include <xrpl/protocol/KeyType.h>
 
 #include <algorithm>
@@ -132,6 +133,10 @@ struct KeyAlgorithm
      */
     std::span<std::uint8_t const> headers;
     /**
+     * The size of the smallest signature.
+     */
+    std::size_t minSignatureSize;
+    /**
      * The size of the largest signature.
      */
     std::size_t maxSignatureSize;
@@ -171,15 +176,24 @@ namespace detail {
  * Every signature algorithm this build has, in the order of the macro file.
  */
 inline constexpr std::array kKeyAlgorithms{
-#define KEY_ALGORITHM(                                                             \
-    type, value, name, publicKeySize, headers, maxSignatureSize, roles, amendment) \
-    KeyAlgorithm{                                                                  \
-        KeyType::type,                                                             \
-        publicKeySize,                                                             \
-        detail::k##type##Headers,                                                  \
-        maxSignatureSize,                                                          \
-        roles,                                                                     \
-        amendment,                                                                 \
+#define KEY_ALGORITHM(            \
+    type,                         \
+    value,                        \
+    name,                         \
+    publicKeySize,                \
+    headers,                      \
+    minSignatureSize,             \
+    maxSignatureSize,             \
+    roles,                        \
+    amendment)                    \
+    KeyAlgorithm{                 \
+        KeyType::type,            \
+        publicKeySize,            \
+        detail::k##type##Headers, \
+        minSignatureSize,         \
+        maxSignatureSize,         \
+        roles,                    \
+        amendment,                \
         &detail::k##type##Operations},
 
 #include <xrpl/protocol/detail/key_algorithms.macro>

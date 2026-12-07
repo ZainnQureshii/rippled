@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Buffer.h>
 #include <xrpl/basics/CountedObject.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
@@ -16,15 +17,18 @@
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/UOVKey.h>
 #include <xrpl/protocol/UintTypes.h>
-#include <xrpl/protocol/tokens.h>
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace xrpl {
 
@@ -46,6 +50,10 @@ class STValidation final : public STObject, public CountedObject<STValidation>
 
     // The public key associated with the key used to sign this validation
     PublicKey const signingPubKey_;
+
+    // The uov key form that a validator reference in signingPubKey_ names:
+    // null for every other key, and for a reference with no current manifest.
+    uov::SharedKeyForm const signingKeyForm_;
 
     // The ID of the validator that issued this validation. For validators
     // that use manifests this will be derived from the master public key.
@@ -88,6 +96,28 @@ public:
     STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, DeserializeOptions options);
 
     /**
+     * Construct a STValidation from a peer from serialized data, resolving a
+     * uov validator reference to the key form that verifies it.
+     *
+     * @param sit Iterator over serialized data
+     * @param lookupNodeID As for the constructor above.
+     * @param lookupKeyForm Invocable with signature
+     *                         uov::SharedKeyForm(PublicKey const&)
+     *                      called only for a uov validator reference: the key
+     *                      form of the current manifest whose signing key it
+     *                      is, or null.
+     * @param options Options controlling deserialization
+     *
+     * @note Throws if the object is not valid
+     */
+    template <class LookupNodeID, class LookupKeyForm>
+    STValidation(
+        SerialIter& sit,
+        LookupNodeID&& lookupNodeID,
+        LookupKeyForm&& lookupKeyForm,
+        DeserializeOptions options);
+
+    /**
      * Construct, sign and trust a new STValidation issued by this node.
      *
      * @param signTime When the validation is signed
@@ -101,6 +131,25 @@ public:
         NetClock::time_point signTime,
         PublicKey const& pk,
         SecretKey const& sk,
+        NodeID const& nodeID,
+        F&& f);
+
+    /**
+     * Construct, sign and trust a new STValidation issued by this node,
+     * signed by a signer that holds the secret key.
+     *
+     * @param signTime When the validation is signed
+     * @param pk The current signing public key
+     * @param signDigest Invocable with signature Buffer(UInt256 const&):
+     *     signs the validation's signing hash with the secret key of `pk`
+     * @param nodeID ID corresponding to node's public master key
+     * @param f callback function to "fill" the validation with necessary data
+     */
+    template <typename F, std::invocable<UInt256 const&> Signer>
+    STValidation(
+        NetClock::time_point signTime,
+        PublicKey const& pk,
+        Signer&& signDigest,
         NodeID const& nodeID,
         F&& f);
 
@@ -123,6 +172,15 @@ public:
 
     [[nodiscard]] NodeID const&
     getNodeID() const noexcept;
+
+    /**
+     * The uov key form that a validator reference resolved to.
+     *
+     * @return null for a key that is not a validator reference, and for a
+     *         reference with no current manifest when the validation was read.
+     */
+    [[nodiscard]] uov::SharedKeyForm const&
+    getSigningKeyForm() const noexcept;
 
     /**
      * Whether this validation carries a good signature.
@@ -169,7 +227,7 @@ public:
            << " signer_public_key: " << getSignerPublic() << " node_id: " << getNodeID()
            << " is_valid: " << isValid() << " is_full: " << isFull()
            << " is_trusted: " << isTrusted() << " signing_hash: " << getSigningHash()
-           << " base58: " << toBase58(TokenType::NodePublic, getSignerPublic());
+           << " node_public_key: " << toNodePublicText(getSignerPublic());
         return ss.str();
     }
 
@@ -187,15 +245,35 @@ private:
 
 template <class LookupNodeID>
 STValidation::STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, DeserializeOptions options)
+    : STValidation(
+          sit,
+          std::forward<LookupNodeID>(lookupNodeID),
+          [](PublicKey const&) { return uov::SharedKeyForm{}; },
+          options)
+{
+}
+
+template <class LookupNodeID, class LookupKeyForm>
+STValidation::STValidation(
+    SerialIter& sit,
+    LookupNodeID&& lookupNodeID,
+    LookupKeyForm&& lookupKeyForm,
+    DeserializeOptions options)
     : STObject(validationFormat(), sit, sfValidation, options.requireCanonicalOrder)
     , signingPubKey_([this] {
         auto const spk = getFieldVL(sfSigningPubKey);
 
+        // Validations are signed with a secp256k1 key or a uov key named by
+        // its validator reference. Ed25519 has never been valid for
+        // validations and is still rejected.
         if (!isKeyAllowed(makeSlice(spk), KeyRole::ValidatorSigning, EnabledAlgorithms::compiled()))
             Throw<std::runtime_error>("Invalid public key in validation");
 
         return PublicKey{makeSlice(spk)};
     }())
+    , signingKeyForm_(
+          uov::isValidatorReference(signingPubKey_.slice()) ? lookupKeyForm(signingPubKey_)
+                                                            : uov::SharedKeyForm{})
     , nodeID_(lookupNodeID(signingPubKey_))
 {
     if (options.checkSignature && !isValid())
@@ -224,6 +302,22 @@ STValidation::STValidation(
     SecretKey const& sk,
     NodeID const& nodeID,
     F&& f)
+    : STValidation(
+          signTime,
+          pk,
+          [&pk, &sk](UInt256 const& digest) { return xrpl::signDigest(pk, sk, digest); },
+          nodeID,
+          std::forward<F>(f))
+{
+}
+
+template <typename F, std::invocable<UInt256 const&> Signer>
+STValidation::STValidation(
+    NetClock::time_point signTime,
+    PublicKey const& pk,
+    Signer&& signDigest,
+    NodeID const& nodeID,
+    F&& f)
     : STObject(validationFormat(), sfValidation)
     , signingPubKey_(pk)
     , nodeID_(nodeID)
@@ -234,9 +328,13 @@ STValidation::STValidation(
         "xrpl::STValidation::STValidation(PublicKey, SecretKey) : nonzero "
         "node");
 
-    // First, set our own public key:
+    // First, set our own public key. Only secp256k1 and a uov validator
+    // reference are valid for signing validations; Ed25519 has never been
+    // supported here.
     if (!isKeyAllowed(pk, KeyRole::ValidatorSigning, EnabledAlgorithms::compiled()))
-        logicError("We can only use secp256k1 keys for signing validations");
+        // LCOV_EXCL_START logicError ends the process
+        logicError("Validation signing requires a secp256k1 or uov key");
+    // LCOV_EXCL_STOP
 
     setFieldVL(sfSigningPubKey, pk.slice());
     setFieldU32(sfSigningTime, signTime.time_since_epoch().count());
@@ -246,14 +344,16 @@ STValidation::STValidation(
 
     // Finally, sign the validation and mark it as trusted:
     setFlag(kVfFullyCanonicalSig);
-    setFieldVL(sfSignature, signDigest(pk, sk, getSigningHash()));
+    setFieldVL(sfSignature, signDigest(getSigningHash()));
     setTrusted();
 
     // Check to ensure that all required fields are present.
     for (auto const& e : validationFormat())
     {
         if (e.style() == SoeRequired && !isFieldPresent(e.sField()))
+            // LCOV_EXCL_START logicError ends the process
             logicError("Required field '" + e.sField().getName() + "' missing from validation.");
+        // LCOV_EXCL_STOP
     }
 
     // We just signed this, so it should be valid.
@@ -270,6 +370,12 @@ inline NodeID const&
 STValidation::getNodeID() const noexcept
 {
     return nodeID_;
+}
+
+inline uov::SharedKeyForm const&
+STValidation::getSigningKeyForm() const noexcept
+{
+    return signingKeyForm_;
 }
 
 inline bool

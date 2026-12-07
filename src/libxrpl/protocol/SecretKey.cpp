@@ -12,6 +12,7 @@
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Seed.h>
+#include <xrpl/protocol/UOVKey.h>
 #include <xrpl/protocol/detail/secp256k1.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/tokens.h>
@@ -209,7 +210,11 @@ signDigest(PublicKey const& pk, SecretKey const& sk, UInt256 const& digest)
 {
     auto const* const algorithm = keyAlgorithmOf(pk);
     if (algorithm == nullptr || algorithm->operations->signDigest == nullptr)
-        logicError("sign: secp256k1 required for digest signing");
+    {
+        // LCOV_EXCL_START logicError ends the process
+        logicError("signDigest: secp256k1 or a uov validator reference required");
+        // LCOV_EXCL_STOP
+    }
 
     return algorithm->operations->signDigest(sk, digest);
 }
@@ -217,7 +222,9 @@ signDigest(PublicKey const& pk, SecretKey const& sk, UInt256 const& digest)
 Buffer
 sign(PublicKey const& pk, SecretKey const& sk, Slice const& m)
 {
-    auto const* const algorithm = keyAlgorithmOf(pk);
+    // publicKeyType gives a type for every PublicKey, the account reference
+    // of a uov key among them, which has no row of the table.
+    auto const* const algorithm = keyAlgorithm(*publicKeyType(pk.slice()));
     if (algorithm == nullptr || algorithm->operations->signMessage == nullptr)
         logicError("sign: invalid type");
 
@@ -253,15 +260,38 @@ generateSecretKey(KeyType type, Seed const& seed)
         return sk;
     }
 
-    logicError("generateSecretKey: unknown key type");
+    if (type == KeyType::UOV)
+    {
+        auto key = uov::seedFromFamilySeed(seed);
+        SecretKey const sk{Slice{key.data(), key.size()}};
+        secureErase(key.data(), key.size());
+        return sk;
+    }
+
+    logicError("generateSecretKey: unknown key type");  // LCOV_EXCL_LINE no other KeyType
 }
 
 PublicKey
 derivePublicKey(KeyType type, SecretKey const& sk)
 {
+    // The key of a uov seed is its account reference, which has no row of the
+    // table.
+    if (type == KeyType::UOV)
+    {
+        auto const form =
+            uov::publicKeyFromSeed(uov::ParameterSet::UovIp, Slice{sk.data(), sk.size()});
+        if (!form)
+        {
+            // LCOV_EXCL_START pqov failure
+            logicError("derivePublicKey: uov key derivation failed");
+            // LCOV_EXCL_STOP
+        }
+        return PublicKey{makeSlice(uov::makeAccountReference(uov::calcKeyID(makeSlice(*form))))};
+    }
+
     auto const* const algorithm = keyAlgorithm(type);
     if (algorithm == nullptr || algorithm->operations->derivePublic == nullptr)
-        logicError("derivePublicKey: bad key type");
+        logicError("derivePublicKey: bad key type");  // LCOV_EXCL_LINE no other KeyType
 
     return algorithm->operations->derivePublic(sk);
 }

@@ -23,10 +23,10 @@
 #include <xrpl/protocol/KeyAlgorithm.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STValidation.h>
+#include <xrpl/protocol/UOVKey.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
-#include <xrpl/protocol/tokens.h>
 #include <xrpl/server/Manifest.h>
 #include <xrpl/server/NetworkOPs.h>
 
@@ -57,6 +57,28 @@
 #include <vector>
 
 namespace xrpl {
+
+namespace {
+
+// Whether `sig` is a publisher's signature of a list's decoded blob `data` by its signing key,
+// which verifies by its key form `form` when it is a uov key.
+bool
+listSignatureValid(
+    PublicKey const& signingKey,
+    uov::SharedKeyForm const& form,
+    Slice const& data,
+    Slice const& sig)
+{
+    if (form)
+    {
+        return uov::verifyManifestKey(
+                   uov::validatorReferenceKeyHash(signingKey.slice()), *form, data, sig) ==
+            uov::Verdict::Valid;
+    }
+    return xrpl::verify(signingKey, data, sig);
+}
+
+}  // namespace
 
 std::string
 to_string(ListDisposition disposition)
@@ -179,9 +201,9 @@ ValidatorList::load(
 
         auto const ret = strUnHex(key);
 
+        // A publisher key is classical or, for a uov master, its 0xF2 reference.
         if (!ret ||
-            !isKeyAllowed(
-                makeSlice(*ret), KeyRole::PublisherKey, EnabledAlgorithms::alwaysEnabled()))
+            !isKeyAllowed(makeSlice(*ret), KeyRole::PublisherKey, EnabledAlgorithms::compiled()))
         {
             JLOG(j_.error()) << "Invalid validator list publisher key: " << key;
             return false;
@@ -236,8 +258,7 @@ ValidatorList::load(
         auto const [_, inserted] = keyListings_.insert({*localPubKey_, listThreshold_});
         if (inserted)
         {
-            JLOG(j_.debug()) << "Added own master key "
-                             << toBase58(TokenType::NodePublic, *localPubKey_);
+            JLOG(j_.debug()) << "Added own master key " << toNodePublicText(*localPubKey_);
         }
     }
 
@@ -256,7 +277,7 @@ ValidatorList::load(
             return false;
         }
 
-        auto const id = parseBase58<PublicKey>(TokenType::NodePublic, match[1].str());
+        auto const id = parseNodePublicText(match[1].str());
 
         if (!id)
         {
@@ -996,7 +1017,9 @@ ValidatorList::updatePublisherList(
 
     for (auto const& valManifest : manifests)
     {
-        auto m = deserializeManifest(base64Decode(valManifest));
+        // A list carries no manifest with a uov key: a validator's peers relay it.
+        auto const serialized = base64Decode(valManifest);
+        auto m = deserializeManifest(makeSlice(serialized), EnabledAlgorithms::alwaysEnabled(), j_);
 
         if (!m || !keyListings_.contains(m->masterKey))
         {
@@ -1034,15 +1057,21 @@ ValidatorList::applyList(
     // memory for an input that cannot be a valid manifest. deserializeManifest
     // also enforces the decoded-byte limit, but checking here avoids the
     // base64 decode entirely.
-    if (manifest.size() > base64::encodedSize(maxManifestBytes(EnabledAlgorithms::alwaysEnabled())))
+    if (manifest.size() > kMaxManifestBase64)
     {
         JLOG(j_.warn()) << "UNL manifest exceeds maximum size";
         return PublisherListStats{ListDisposition::Invalid};
     }
-    auto m = deserializeManifest(base64Decode(manifest));
+    auto m = deserializeManifest(base64Decode(manifest), j_);
     if (!m)
     {
         JLOG(j_.warn()) << "UNL manifest cannot be deserialized";
+        return PublisherListStats{ListDisposition::Invalid};
+    }
+    // A uov master key signs only for a uov signing key.
+    if (!validatorKeysEnabled(*m, true))
+    {
+        JLOG(j_.warn()) << "UNL manifest has a key of a type that is not accepted";
         return PublisherListStats{ListDisposition::Invalid};
     }
 
@@ -1054,7 +1083,7 @@ ValidatorList::applyList(
         return PublisherListStats{result};
     }
 
-    if (!isKeyAllowed(*pubKeyOpt, KeyRole::PublisherKey, EnabledAlgorithms::alwaysEnabled()))
+    if (!isKeyAllowed(*pubKeyOpt, KeyRole::PublisherKey, EnabledAlgorithms::compiled()))
     {
         // This is an impossible situation because we will never load an
         // invalid public key type (see checks in `ValidatorList::load`) however
@@ -1152,11 +1181,11 @@ ValidatorList::applyList(
                 std::optional<Blob> const ret =
                     strUnHex(val[jss::validation_public_key].asString());
 
+                // A list names a master by a secp256k1 or Ed25519 key or by a uov validator
+                // reference; updateTrusted decides whether a reference is trusted.
                 if (!ret ||
                     !isKeyAllowed(
-                        makeSlice(*ret),
-                        KeyRole::ValidatorMaster,
-                        EnabledAlgorithms::alwaysEnabled()))
+                        makeSlice(*ret), KeyRole::ValidatorMaster, EnabledAlgorithms::compiled()))
                 {
                     JLOG(j_.error())
                         << "Invalid node identity: " << val[jss::validation_public_key].asString();
@@ -1257,6 +1286,8 @@ ValidatorList::verify(
     std::string const& blob,
     std::string const& signature)
 {
+    // A uov master key is 0xF2 and SHA-512-half of the key form the manifest carries, so a
+    // publisher configured by that reference matches only a manifest with that key form.
     if (!publisherLists_.contains(manifest.masterKey))
         return {ListDisposition::Untrusted, {}};
 
@@ -1282,7 +1313,12 @@ ValidatorList::verify(
 
     auto const sig = strUnHex(signature);
     auto const data = base64Decode(blob);
-    if (!sig || !xrpl::verify(*signingKey, makeSlice(data), makeSlice(*sig)))
+    if (!sig ||
+        !listSignatureValid(
+            *signingKey,
+            publisherManifests_.getSigningKeyForm(*signingKey),
+            makeSlice(data),
+            makeSlice(*sig)))
         return {ListDisposition::Invalid, masterPubKey};
 
     json::Reader r;
@@ -1568,7 +1604,7 @@ ValidatorList::getJson() const
     json::Value& jLocalStaticKeys = (res[jss::local_static_keys] = json::ValueType::Array);
 
     for (auto const& key : localPublisherList_.list)
-        jLocalStaticKeys.append(toBase58(TokenType::NodePublic, key));
+        jLocalStaticKeys.append(toNodePublicText(key));
 
     // Publisher lists
     json::Value& jPublisherLists = (res[jss::publisher_lists] = json::ValueType::Array);
@@ -1590,7 +1626,7 @@ ValidatorList::getJson() const
             json::Value& keys = (target[jss::list] = json::ValueType::Array);
             for (auto const& key : publisherList.list)
             {
-                keys.append(toBase58(TokenType::NodePublic, key));
+                keys.append(toNodePublicText(key));
             }
         };
         {
@@ -1623,7 +1659,7 @@ ValidatorList::getJson() const
     json::Value& jValidatorKeys = (res[jss::trusted_validator_keys] = json::ValueType::Array);
     for (auto const& k : trustedMasterKeys_)
     {
-        jValidatorKeys.append(toBase58(TokenType::NodePublic, k));
+        jValidatorKeys.append(toNodePublicText(k));
     }
 
     // signing keys
@@ -1632,8 +1668,8 @@ ValidatorList::getJson() const
         auto const it = keyListings_.find(manifest.masterKey);
         if (it != keyListings_.end() && manifest.signingKey)
         {
-            jSigningKeys[toBase58(TokenType::NodePublic, manifest.masterKey)] =
-                toBase58(TokenType::NodePublic, *manifest.signingKey);
+            jSigningKeys[toNodePublicText(manifest.masterKey)] =
+                toNodePublicText(*manifest.signingKey);
         }
     });
 
@@ -1643,7 +1679,7 @@ ValidatorList::getJson() const
         json::Value& jNegativeUNL = (res[jss::NegativeUNL] = json::ValueType::Array);
         for (auto const& k : negativeUNL_)
         {
-            jNegativeUNL.append(toBase58(TokenType::NodePublic, k));
+            jNegativeUNL.append(toNodePublicText(k));
         }
     }
 
@@ -1697,9 +1733,9 @@ ValidatorList::getAvailable(
 
     auto const keyBlob = strUnHex(pubKey);
 
+    // The key of a configured publisher: classical or a 0xF2 reference.
     if (!keyBlob ||
-        !isKeyAllowed(
-            makeSlice(*keyBlob), KeyRole::PublisherKey, EnabledAlgorithms::alwaysEnabled()))
+        !isKeyAllowed(makeSlice(*keyBlob), KeyRole::PublisherKey, EnabledAlgorithms::compiled()))
     {
         JLOG(j_.warn()) << "Invalid requested validator list publisher key: " << pubKey;
         return {};
@@ -1815,7 +1851,8 @@ ValidatorList::updateTrusted(
     NetClock::time_point closeTime,
     NetworkOPs& ops,
     Overlay& overlay,
-    HashRouter& hashRouter)
+    HashRouter& hashRouter,
+    bool uovMastersTrusted)
 {
     using namespace std::chrono_literals;
     if (timeKeeper_.now() > closeTime + 30s)
@@ -1902,12 +1939,21 @@ ValidatorList::updateTrusted(
 
     TrustChanges trustChanges;
 
+    // A uov reference that a list or [validators] names, or the master key of a local uov
+    // token, is trusted only while uov master keys are trusted.
+    auto const algorithms =
+        uovMastersTrusted ? EnabledAlgorithms::compiled() : EnabledAlgorithms::alwaysEnabled();
+    auto const enabled = [&algorithms](PublicKey const& key) {
+        return isKeyAllowed(key.slice(), KeyRole::ValidatorMaster, algorithms);
+    };
+
     auto it = trustedMasterKeys_.cbegin();
     while (it != trustedMasterKeys_.cend())
     {
         auto const kit = keyListings_.find(*it);
         if (kit == keyListings_.end() ||     //
             kit->second < listThreshold_ ||  //
+            !enabled(*it) ||                 //
             validatorManifests_.revoked(*it))
         {
             trustChanges.removed.insert(calcNodeID(*it));
@@ -1924,9 +1970,11 @@ ValidatorList::updateTrusted(
 
     for (auto const& val : keyListings_)
     {
-        if (val.second >= listThreshold_ && !validatorManifests_.revoked(val.first) &&
-            trustedMasterKeys_.emplace(val.first).second)
+        if (val.second >= listThreshold_ && enabled(val.first) &&
+            !validatorManifests_.revoked(val.first) && trustedMasterKeys_.emplace(val.first).second)
+        {
             trustChanges.added.insert(calcNodeID(val.first));
+        }
     }
 
     // If there were any changes, we need to update the ephemeral signing

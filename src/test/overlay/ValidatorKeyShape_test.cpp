@@ -25,8 +25,7 @@ namespace xrpl::test {
 
 // Drives PeerImp::onMessage(TMProposeSet) directly to pin the check of a
 // proposal's key type and signature size, which runs before any other check,
-// and OverlayImpl::onManifests to pin the size bound and the parse of a
-// manifests message.
+// and OverlayImpl::onManifests to pin the parse of a manifests message.
 class ValidatorKeyShape_test : public beast::unit_test::Suite
 {
     static std::shared_ptr<protocol::TMProposeSet>
@@ -94,12 +93,6 @@ class ValidatorKeyShape_test : public beast::unit_test::Suite
 
         Env env{*this};
         auto const peer = makeCapturePeer(env);
-
-        // With the default counts: 600 manifests of 358 bytes, each with 8
-        // bytes of framing.
-        BEAST_EXPECTS(
-            peer->maxManifestsMessageSize() == 219'600,
-            std::to_string(peer->maxManifestsMessageSize()));
 
         auto const master = generateKeyPair(KeyType::Ed25519, generateSeed("master"));
         auto const signing = generateKeyPair(KeyType::Secp256k1, generateSeed("signing"));

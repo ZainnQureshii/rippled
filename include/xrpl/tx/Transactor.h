@@ -256,6 +256,19 @@ public:
     static TER
     checkFee(PreclaimContext const& ctx, XRPAmount baseFee);
 
+    /**
+     * Check that the transaction's signers may sign for its accounts.
+     *
+     * The UOV account references the transaction signs with are resolved
+     * and verified here, against ctx.view: checkValidity cannot verify them
+     * without a ledger. The other signatures are verified by checkValidity
+     * before this is called.
+     *
+     * @param ctx The preclaim context.
+     * @return terNO_PUBLISHED_KEY when a reference has no PublishedKey entry,
+     *         tefBAD_SIGNATURE when a reference's signature does not verify,
+     *         otherwise the result of the signer checks.
+     */
     static NotTEC
     checkSign(PreclaimContext const& ctx);
 
@@ -643,7 +656,7 @@ namespace detail {
  * Normally called from preflight1 with ctx.tx.
  */
 NotTEC
-preflightCheckSigningKey(STObject const& sigObject, beast::Journal j);
+preflightCheckSigningKey(STObject const& sigObject, Rules const& rules, beast::Journal j);
 
 /**
  * Checks the special signing key state needed for simulation
