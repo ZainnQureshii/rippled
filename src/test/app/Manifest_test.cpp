@@ -2008,6 +2008,107 @@ public:
     }
 
     void
+    testGossipEntryOfAnotherType()
+    {
+        testcase("applyGossip: an entry of another type at the manifest key is not applied");
+        jtx::Account const master{"gossipMaster", KeyType::Ed25519};
+        jtx::Account const signing{"gossipSigning", KeyType::Ed25519};
+        // A ticket at the key where the manifest of the master key is stored.
+        auto const ticket =
+            std::make_shared<SLE const>(Keylet{ltTICKET, keylet::manifest(master.pk()).key});
+        std::size_t reads = 0;
+        ManifestLedgerReader const reader = [&](Keylet const&) {
+            ++reads;
+            return ticket;
+        };
+
+        ManifestCache cache;
+        auto gossip = deserializeManifest(jtx::makeManifest(master, signing, 1));
+        if (!BEAST_EXPECT(gossip))
+            return;
+        auto const disposition =
+            cache.applyGossip(reader, std::move(*gossip), ManifestRateLimitCapPolicy::Uncapped);
+        BEAST_EXPECTS(reads == 1, std::to_string(reads));
+        BEAST_EXPECTS(disposition == ManifestDisposition::Accepted, to_string(disposition));
+        BEAST_EXPECT(cache.getSequence(master.pk()) == 1u);
+    }
+
+    void
+    testGossipEntryDoesNotParse()
+    {
+        testcase("applyGossip: a copy that does not parse does not stop the gossip");
+        jtx::Account const master{"gossipMaster", KeyType::Ed25519};
+        jtx::Account const signing{"gossipSigning", KeyType::Ed25519};
+
+        // A copy with a higher sequence whose sfPublicKey has 33 bytes that are a key of no type.
+        auto const entry = jtx::manifestLedgerEntry(
+            keylet::manifest(master.pk()), master.id(), jtx::makeManifest(master, signing, 2));
+        Blob notAKey(33, 0x00);
+        notAKey[0] = 0x05;
+        entry->setFieldVL(sfPublicKey, notAKey);
+        std::size_t reads = 0;
+        ManifestLedgerReader const reader = [&](Keylet const&) {
+            ++reads;
+            return entry;
+        };
+
+        ManifestCache cache;
+        auto gossip = deserializeManifest(jtx::makeManifest(master, signing, 1));
+        if (!BEAST_EXPECT(gossip))
+            return;
+        auto const disposition =
+            cache.applyGossip(reader, std::move(*gossip), ManifestRateLimitCapPolicy::Uncapped);
+        BEAST_EXPECTS(reads == 1, std::to_string(reads));
+        BEAST_EXPECTS(disposition == ManifestDisposition::Accepted, to_string(disposition));
+        BEAST_EXPECT(cache.getSequence(master.pk()) == 1u);
+    }
+
+    void
+    testGossipLedgerCopyHeldAtApply()
+    {
+        testcase("applyGossip: a ledger copy that the cache holds at the apply gives Stale");
+        TestStopwatch clock;
+        ManifestCache cache{
+            beast::Journal{beast::Journal::getNullSink()}, kMaxUntrustedCount, clock};
+        auto const master = randomKeyPair(KeyType::Secp256k1);
+        auto const secp = randomKeyPair(KeyType::Secp256k1);
+        auto const capped = ManifestRateLimitCapPolicy::Capped;
+
+        // The cache holds sequence 1, and the ledger holds sequence 3.
+        auto held = deserializeManifest(jtx::uovValidatorManifest(master, jtx::uovKey(0), 1));
+        if (!BEAST_EXPECT(held))
+            return;
+        auto const heldDisposition = cache.applyManifest(std::move(*held), capped);
+        BEAST_EXPECTS(heldDisposition == ManifestDisposition::Accepted, to_string(heldDisposition));
+
+        auto const onLedger = base64Decode(
+            makeManifestString(master.first, master.second, secp.first, secp.second, 3));
+        std::shared_ptr<SLE const> const entry = jtx::manifestLedgerEntry(
+            keylet::manifest(master.first), calcAccountID(master.first), onLedger);
+
+        // The reader applies the manifest of the ledger before it returns the entry, as
+        // another thread can between the read and the apply.
+        auto betweenDisposition = ManifestDisposition::Invalid;
+        ManifestLedgerReader const reader = [&](Keylet const&) {
+            if (auto m = deserializeManifest(onLedger))
+                betweenDisposition = cache.applyManifest(std::move(*m), capped);
+            return entry;
+        };
+
+        // A peer sends sequence 2 with a new uov signing key. Applied by itself it gives
+        // UntrustedRate: the uov manifest with sequence 1 was accepted at the same time.
+        auto gossip = deserializeManifest(jtx::uovValidatorManifest(master, jtx::uovKey(1), 2));
+        if (!BEAST_EXPECT(gossip))
+            return;
+        auto const disposition = cache.applyGossip(reader, std::move(*gossip), capped);
+        BEAST_EXPECTS(
+            betweenDisposition == ManifestDisposition::Accepted, to_string(betweenDisposition));
+        BEAST_EXPECTS(disposition == ManifestDisposition::Stale, to_string(disposition));
+        BEAST_EXPECT(cache.getSequence(master.first) == 3u);
+        BEAST_EXPECT(cache.getSigningKey(master.first) == secp.first);
+    }
+
+    void
     testManifestHash()
     {
         testcase("Manifest: hash");
@@ -2246,6 +2347,9 @@ public:
         testLedgerCopyRefusedSequence();
         testLedgerCopyDoesNotParse();
         testLedgerCopyUovMasterOtherKey();
+        testGossipEntryOfAnotherType();
+        testGossipEntryDoesNotParse();
+        testGossipLedgerCopyHeldAtApply();
         testManifestHash();
         testManifestDispositionText();
         testManifestVectors();
