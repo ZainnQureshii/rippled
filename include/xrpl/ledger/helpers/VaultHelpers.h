@@ -470,6 +470,11 @@ assetsToSharesWithdraw(
  *              loss when computing the exchange rate.
  *
  * @return The number of assets, or nullopt on error.
+ * @throws AmountOutOfRange if the payout does not fit the vault asset, e.g.
+ *         more shares of an XRP vault than there are drops. Only an XRP vault
+ *         can throw it, so VaultWithdraw::preclaim catches it beside
+ *         std::overflow_error and VaultClawback, which refuses XRP vaults in
+ *         preclaim, does not.
  */
 [[nodiscard]] std::optional<STAmount>
 sharesToAssetsWithdraw(

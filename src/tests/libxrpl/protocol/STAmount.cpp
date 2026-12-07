@@ -403,3 +403,26 @@ TEST(STAmount, mul_div_round_avoids_double_rounding)
         mulDivRound(big, bigOne, bigPlus, assets.mptAsset, kUp),
         STAmount(assets.mpt, std::int64_t{99'999'999'999'999'999}));
 }
+
+TEST(STAmount, amount_out_of_range_xrp)
+{
+    Number const aboveRange{static_cast<std::int64_t>(STAmount::kMaxNativeN) + 1};
+    Number const atRange{static_cast<std::int64_t>(STAmount::kMaxNativeN)};
+
+    EXPECT_TRUE(isRepresentable(xrpIssue(), atRange));
+    EXPECT_FALSE(isRepresentable(xrpIssue(), aboveRange));
+    EXPECT_NO_THROW((void)STAmount(xrpIssue(), atRange));
+    EXPECT_THROW((void)STAmount(xrpIssue(), aboveRange), AmountOutOfRange);
+
+    // The native fast path in multiply refuses the product before building it.
+    STAmount const big{XRPAmount{4'000'000'000}};
+    EXPECT_THROW((void)multiply(big, big, xrpIssue()), AmountOutOfRange);
+    EXPECT_THROW((void)mulRound(big, big, xrpIssue(), false), AmountOutOfRange);
+}
+
+TEST(STAmount, amount_out_of_range_is_runtime_error)
+{
+    // Existing handlers that catch std::runtime_error keep working.
+    Number const aboveRange{static_cast<std::int64_t>(STAmount::kMaxNativeN) + 1};
+    EXPECT_THROW((void)STAmount(xrpIssue(), aboveRange), std::runtime_error);
+}

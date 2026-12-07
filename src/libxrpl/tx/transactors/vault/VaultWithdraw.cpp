@@ -216,6 +216,23 @@ VaultWithdraw::preclaim(PreclaimContext const& ctx)
                 << ", amount=" << amount.value();
             return tecPATH_DRY;
         }
+        catch (AmountOutOfRange const&)
+        {
+            // The share count comes straight from the transaction, so the payout can exceed what
+            // the vault asset is able to hold: an XRP vault mints one share per drop, and more
+            // than 1e17 shares convert to more drops than exist. Same outcome as the overflow
+            // above.
+            // Pre-fixLendingProtocolV1_2: the exception escaped the transactor and the framework
+            // reported tefEXCEPTION. Kept so ledger replay matches.
+            // doApply needs no such handler. It repeats this conversion on the same ledger state,
+            // and since fixCleanup3_4_0 an asset-denominated withdrawal never pays out more than
+            // the amount requested.
+            if (!ctx.view.rules().enabled(fixLendingProtocolV1_2))
+                throw;
+            JLOG(ctx.j.debug()) << "VaultWithdraw: payout does not fit the vault asset, amount="
+                                << amount.value();
+            return tecPATH_DRY;
+        }
     }
     else
     {
